@@ -1456,6 +1456,15 @@ int _xvg_get_current_font_weight(XVG* xcl)
     return (int)(sl->coords[sl->wght_index] >> 16);
 }
 
+void _xvg_update_space_advance(XVGFontSlot* sl)
+{
+    FT_UInt  space_glyph_idx = FT_Get_Char_Index(sl->ft_face, ' ');
+    FT_Fixed advance         = 0;
+    int      err             = FT_Get_Advance(sl->ft_face, space_glyph_idx, FT_LOAD_NO_SCALE, &advance);
+    XVG_ASSERT(err == 0);
+    sl->space_advance = advance;
+}
+
 XVGFont _xvg_add_font_from_memory_impl(XVG* xcl, const void* data, size_t datalen, bool owned)
 {
     for (int i = 0; i < XVG_ARRLEN(xcl->fonts); i++)
@@ -1497,11 +1506,7 @@ XVGFont _xvg_add_font_from_memory_impl(XVG* xcl, const void* data, size_t datale
                 FT_Done_MM_Var(xcl->ft_lib, amaster);
             }
 
-            FT_UInt  space_char = 32;
-            FT_Fixed advance    = 0;
-            err                 = FT_Get_Advance(sl->ft_face, space_char, FT_LOAD_NO_SCALE, &advance);
-            XVG_ASSERT(err == 0);
-            sl->space_advance = advance;
+            _xvg_update_space_advance(sl);
 
             XVGFont font   = {0};
             font._slot_num = i + 1;
@@ -1556,6 +1561,7 @@ bool xvg_set_font_ex(XVG* xvg, XVGFont font, int weight)
         sl->coords[sl->wght_index] = coord;
         int err                    = FT_Set_Var_Design_Coordinates(sl->ft_face, sl->num_coords, sl->coords);
         XVG_ASSERT(err == 0);
+        _xvg_update_space_advance(sl);
         return err == 0;
     }
 
@@ -1568,11 +1574,22 @@ bool xvg_set_font_ex(XVG* xvg, XVGFont font, int weight)
 //    ██║   ██╔══╝   ██╔██╗    ██║
 //    ██║   ███████╗██╔╝ ██╗   ██║
 //    ╚═╝   ╚══════╝╚═╝  ╚═╝   ╚═╝
+// 1: FreeType auto-hinter (autofit module). 0: unhinted outlines, which is what we shipped before autofit was
+// compiled in. Flip this to compare. Glyphs are cached, so restart the app after changing it
+#ifndef XVG_FT_HINTING
+#define XVG_FT_HINTING 1
+#endif
+#if XVG_FT_HINTING
+#define XVG_FT_HINT_FLAG FT_LOAD_FORCE_AUTOHINT
+#else
+#define XVG_FT_HINT_FLAG FT_LOAD_NO_HINTING
+#endif
+
 enum
 {
 #if defined(XVG_TEXT_SINGLECHANNEL)
     XVG_FT_RENDER_MODE       = FT_RENDER_MODE_NORMAL,
-    XVG_FT_LOAD              = FT_LOAD_RENDER | FT_LOAD_FORCE_AUTOHINT | FT_LOAD_TARGET_NORMAL,
+    XVG_FT_LOAD              = FT_LOAD_RENDER | XVG_FT_HINT_FLAG | FT_LOAD_TARGET_NORMAL,
     XVG_FT_PIXEL_MODE        = FT_PIXEL_MODE_GRAY,
     XVG_FT_BITMAP_CHANNELS   = 1,
     XVG_GLYPH_ATLAS_CHANNELS = 1,
@@ -1580,7 +1597,7 @@ enum
 #endif
 #if defined(XVG_TEXT_MULTICHANNEL)
     XVG_FT_RENDER_MODE       = FT_RENDER_MODE_LCD, // subpixel antialiasing, horizontal screen
-    XVG_FT_LOAD              = FT_LOAD_RENDER | FT_LOAD_FORCE_AUTOHINT | FT_LOAD_TARGET_LCD,
+    XVG_FT_LOAD              = FT_LOAD_RENDER | XVG_FT_HINT_FLAG | FT_LOAD_TARGET_LCD,
     XVG_FT_PIXEL_MODE        = FT_PIXEL_MODE_LCD,
     XVG_FT_BITMAP_CHANNELS   = 3,
     XVG_GLYPH_ATLAS_CHANNELS = 4,
@@ -2078,6 +2095,15 @@ const XVGTextLayout* xvg_create_text_layout(
                 .rect = _xvg_get_atlas_rect(xcl->xvg, cp.i32, glyph_idx, font_size, font_weight),
             };
 
+            // Kerning moves this glyph and everything after it, so it goes into the cursor.
+            // Done before the space bookkeeping below so word wrapping sees the same cursor positions
+            {
+                FT_Vector kerning  = {0};
+                int       kern_err = FT_Get_Kerning(face, prev_glyph_idx, glyph_idx, FT_KERNING_DEFAULT, &kerning);
+                if (kern_err == 0)
+                    CursorX += kerning.x;
+            }
+
             if (cp.i32 == 32) // space
             {
                 glyph.rect.w             = space_advance >> 6;
@@ -2092,10 +2118,8 @@ const XVGTextLayout* xvg_create_text_layout(
             {
                 line_ymax = xm_maxi(line_ymax, glyph.rect.bearing_y);
                 line_ymin = xm_mini(line_ymin, glyph.rect.bearing_y - glyph.rect.h);
-                FT_Vector kerning;
-                FT_Get_Kerning(face, prev_glyph_idx, glyph_idx, FT_KERNING_DEFAULT, &kerning);
-                glyph.x = (CursorX + kerning.x) >> 6;
-                glyph.y = (CursorY + kerning.y) >> 6;
+                glyph.x = CursorX >> 6;
+                glyph.y = CursorY >> 6;
                 XVG_ASSERT(glyph.x >= 0);
 
                 line_xmax = xm_maxi(line_xmax, glyph.x + glyph.rect.w + glyph.rect.bearing_x);
@@ -2125,7 +2149,8 @@ const XVGTextLayout* xvg_create_text_layout(
                     if (last_edge + ellipsis_width_px <= break_row_x_px)
                         break;
 
-                    CursorX -= last->rect.advance_x;
+                    // Rewind to where this glyph was placed. Subtracting its advance alone would leave its kerning behind
+                    CursorX = (int64_t)last->x << 6;
                     layout->num_glyphs--;
                 }
 
