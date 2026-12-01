@@ -13,7 +13,6 @@
 // TODO: support fallback fonts for missing glyphs
 // TODO: support colour gradients for text
 // TODO: provide a simple atlas abstraction so users can render icons with something like nanosvg into the atlas
-// TODO: provide functions for clearing atlases. Possibly useful when resizing windows
 // TODO: Try using a "scissor buffer" in the vertex shader to clip rectangles there, instead of through DX11/Metal. This
          will improve batch sizes
 // TODO: sometimes horizontally centred text looks "off by one". This may have something to do with the "bearing"
@@ -452,6 +451,12 @@ void xvg_command_list_range_scale_opacity(XVGCommandList* xcl, const XVGCommandL
 
 void xvg_begin_frame(XVG*);
 void xvg_end_frame(XVG*);
+// Empties every glyph & icon atlas immediately, so text and icons are rasterised again as they're drawn.
+// It's recommended to call this at the beginning of a frame eg. after display scaling
+// Text layouts kept across frames (eg. xvg_copy_text_layout_with_arena) point at emptied atlas rects
+// Might need a generation counter to auto-detect this problem. Or just write software so fast fast we're not tempted
+// to cache anything?
+void xvg_clear_atlases(XVG*);
 void xvg_command_list_begin_frame(XVGCommandList* xcl);
 void xvg_command_list_end_frame(XVGCommandList* xcl);
 
@@ -1660,11 +1665,11 @@ int _xvg_try_pack(XVG* xcl, stbrp_rect* rect)
         XVG_ASSERT(can_create_new_atlas);
         if (can_create_new_atlas) // atlas is full
         {
-            // make new atlas
+            // Move to the next atlas. After xvg_clear_atlases() it may already exist (emptied), so reuse it
             xcl->current_atlas.idx++;
-            xcl->atlases[xcl->current_atlas.idx] = _xvg_create_new_atlas();
-
             atlas = xcl->atlases + xcl->current_atlas.idx;
+            if (atlas->img_data == NULL)
+                *atlas = _xvg_create_new_atlas();
 
             // Clear rectpack
             memset(&xcl->current_atlas.rectpack_ctx, 0, sizeof(xcl->current_atlas.rectpack_ctx));
@@ -2687,6 +2692,33 @@ void xvg_begin_frame(XVG* xcl)
     xcl->arena_top = linked_arena_get_top(xcl->arena);
     linked_arena_clear(xcl->frame_arena);
     xcl->current_font_idx = 0;
+}
+
+void xvg_clear_atlases(XVG* xcl)
+{
+    xarr_setlen(xcl->atlas_rects, 0);
+
+    // Atlases keep their GPU images and CPU buffers and are refilled in order. Zeroed so stale glyphs don't
+    // linger in GPU captures; dirty so the GPU copy is zeroed too
+    for (int i = 0; i < XVG_ARRLEN(xcl->atlases); i++)
+    {
+        XVGAtlas* atlas = &xcl->atlases[i];
+        if (atlas->img_data)
+        {
+            memset(atlas->img_data, 0, XVG_ATLAS_HEIGHT * XVG_ATLAS_ROW_STRIDE);
+            atlas->dirty = true;
+            atlas->full  = false;
+        }
+    }
+
+    xcl->current_atlas.idx = 0;
+    memset(&xcl->current_atlas.rectpack_ctx, 0, sizeof(xcl->current_atlas.rectpack_ctx));
+    stbrp_init_target(
+        &xcl->current_atlas.rectpack_ctx,
+        XVG_ATLAS_WIDTH - RECTPACK_PADDING,
+        XVG_ATLAS_HEIGHT - RECTPACK_PADDING,
+        xcl->current_atlas.nodes,
+        xarr_len(xcl->current_atlas.nodes));
 }
 
 void xvg_end_frame(XVG* xcl)
