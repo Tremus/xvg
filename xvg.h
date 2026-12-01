@@ -285,6 +285,11 @@ typedef struct XVG
     // In theory we could support 16 (a typical hardware limit), but I've arbitrarily chosen 8
     XVGAtlas atlases[8];
 
+    // true: FreeType auto-hinter (autofit module), vertical only. false: unhinted outlines, which is what we shipped before autofit
+    // was compiled in. Defaults to XVG_FT_HINTING. Cached glyphs keep the old setting, so call xvg_clear_atlases()
+    // after changing it
+    bool ft_hinting;
+
     sg_sampler smp_linear;
     sg_sampler smp_nearest_neighbour;
     sg_image   fallback_img;
@@ -1579,22 +1584,13 @@ bool xvg_set_font_ex(XVG* xvg, XVGFont font, int weight)
 //    ██║   ██╔══╝   ██╔██╗    ██║
 //    ██║   ███████╗██╔╝ ██╗   ██║
 //    ╚═╝   ╚══════╝╚═╝  ╚═╝   ╚═╝
-// 1: FreeType auto-hinter (autofit module). 0: unhinted outlines, which is what we shipped before autofit was
-// compiled in. Flip this to compare. Glyphs are cached, so restart the app after changing it
-#ifndef XVG_FT_HINTING
-#define XVG_FT_HINTING 1
-#endif
-#if XVG_FT_HINTING
-#define XVG_FT_HINT_FLAG FT_LOAD_FORCE_AUTOHINT
-#else
-#define XVG_FT_HINT_FLAG FT_LOAD_NO_HINTING
-#endif
-
 enum
 {
 #if defined(XVG_TEXT_SINGLECHANNEL)
     XVG_FT_RENDER_MODE       = FT_RENDER_MODE_NORMAL,
-    XVG_FT_LOAD              = FT_LOAD_RENDER | XVG_FT_HINT_FLAG | FT_LOAD_TARGET_NORMAL,
+    // LIGHT: the auto-hinter only fits vertically (baseline, x-height, horizontal stems), so advances and
+    // horizontal positions stay as designed. Plus a hinting flag, see XVG::ft_hinting
+    XVG_FT_LOAD              = FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT,
     XVG_FT_PIXEL_MODE        = FT_PIXEL_MODE_GRAY,
     XVG_FT_BITMAP_CHANNELS   = 1,
     XVG_GLYPH_ATLAS_CHANNELS = 1,
@@ -1602,7 +1598,8 @@ enum
 #endif
 #if defined(XVG_TEXT_MULTICHANNEL)
     XVG_FT_RENDER_MODE       = FT_RENDER_MODE_LCD, // subpixel antialiasing, horizontal screen
-    XVG_FT_LOAD              = FT_LOAD_RENDER | XVG_FT_HINT_FLAG | FT_LOAD_TARGET_LCD,
+    // The auto-hinter treats LCD like LIGHT: vertical fitting only. Plus a hinting flag, see XVG::ft_hinting
+    XVG_FT_LOAD              = FT_LOAD_RENDER | FT_LOAD_TARGET_LCD,
     XVG_FT_PIXEL_MODE        = FT_PIXEL_MODE_LCD,
     XVG_FT_BITMAP_CHANNELS   = 3,
     XVG_GLYPH_ATLAS_CHANNELS = 4,
@@ -1712,7 +1709,8 @@ int _xvg_raster_glyph(XVG* xvg, int codepoint, uint32_t glyph_index, unsigned fo
     if (!sl->ft_face || atlas->full)
         return num_packed;
 
-    int err = FT_Load_Glyph(sl->ft_face, glyph_index, XVG_FT_LOAD);
+    int load_flags = XVG_FT_LOAD | (xvg->ft_hinting ? FT_LOAD_FORCE_AUTOHINT : FT_LOAD_NO_HINTING);
+    int err        = FT_Load_Glyph(sl->ft_face, glyph_index, load_flags);
     XVG_ASSERT(!err);
 
     const FT_GlyphSlot glyph = sl->ft_face->glyph;
@@ -1728,8 +1726,11 @@ int _xvg_raster_glyph(XVG* xvg, int codepoint, uint32_t glyph_index, unsigned fo
 
         if (num_packed)
         {
-            int expected_height = glyph->metrics.height >> 6;
-            XVG_ASSERT(expected_height == bmp->rows);
+            // Only hinted metrics are grid fitted. Unhinted, the height is fractional and the bitmap covers every
+            // row the ink touches, so it can be a row taller than the truncated height
+            int  expected_height = glyph->metrics.height >> 6;
+            bool height_matches  = expected_height == bmp->rows;
+            XVG_ASSERT(height_matches || !xvg->ft_hinting);
             XVG_ASSERT(glyph->bitmap_left >= -128 && glyph->bitmap_left < 127);
             XVG_ASSERT(glyph->bitmap_top >= -128 && glyph->bitmap_top < 127);
             XVGAtlasRect arect       = {0};
@@ -2522,6 +2523,12 @@ void xvg_init(XVG* xcl)
     xcl->frame_arena = linked_arena_create(0);
 
     xcl->backingScaleFactor = 1;
+
+    // Default: on
+#ifndef XVG_FT_HINTING
+#define XVG_FT_HINTING 1
+#endif
+    xcl->ft_hinting = XVG_FT_HINTING;
 
     static const sg_color_target_state BLEND_DEFAULT = {
         .write_mask = SG_COLORMASK_RGBA,
