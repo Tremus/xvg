@@ -169,13 +169,6 @@ typedef enum XVGTextAA
     XVG_TEXT_AA_GREY = 2, // Greyscale, for screens without stripes (many OLEDs) or of unknown layout
 } XVGTextAA;
 
-// The filter across subpixels for LCD text (XVG::lcd_filter)
-typedef enum XVGLcdFilter
-{
-    XVG_LCD_FILTER_LIGHT = 0, // 3-tap box, FreeType's FT_LCD_FILTER_LIGHT. Sharper; for gamma correct blending
-    XVG_LCD_FILTER_5TAP  = 1, // FreeType's FT_LCD_FILTER_DEFAULT. Softer, with a faint extra column each side
-} XVGLcdFilter;
-
 // Used to identify a unique glyph.
 typedef union XVGAtlasRectHeader
 {
@@ -334,10 +327,6 @@ typedef struct XVG
     // channel builds (macOS) are always greyscale. Defaults to RGB (to be detected per monitor). Greyscale fills R, G
     // and B with the same coverage, and BGR swaps R and B, so the text shader and atlas format don't change
     XVGTextAA text_aa;
-    // lcd_filter: the filter across subpixels for LCD text, either backend. Defaults to light. FreeType's own default
-    // is the 5-tap filter. FreeType's LCD bitmaps reach 2/3 px past the ink with either filter (the light filter leaves
-    // the outer columns empty); xfont's reach 1/3 px with the light filter
-    XVGLcdFilter lcd_filter;
     // 1: glyphs are placed on whole pixels. 3 or 4 (the default): each glyph is rasterised at the nearest 1/3 or 1/4
     // px phase of its pen position, so spacing stays as designed, at up to 3 or 4 atlas entries per glyph. Ignored
     // while FreeType hints in x (ft_hinting_x), which needs whole pixel origins
@@ -1830,11 +1819,7 @@ int _xvg_raster_glyph(
         // Outline and raster working memory are scratch, released before returning. A 127 px LCD glyph needs ~4 MB
         void* const frame_top = linked_arena_get_top(xvg->frame_arena);
 
-        const int             fir5  = lcd && xvg->lcd_filter == XVG_LCD_FILTER_5TAP ? XFONT_RASTER_FIR5 : 0;
-        const XFontRasterMode mode  = (XFontRasterMode)((!lcd  ? XFONT_RASTER_GREY
-                                                         : bgr ? XFONT_RASTER_LCD_BGR
-                                                               : XFONT_RASTER_LCD) |
-                                                       fir5);
+        const XFontRasterMode mode  = !lcd ? XFONT_RASTER_GREY : bgr ? XFONT_RASTER_LCD_BGR : XFONT_RASTER_LCD;
         const float           scale = (float)font_size / sl->xfont.units_per_em;
 
         const size_t outline_mem_len = xfont_outline_mem_size(&sl->xfont);
@@ -1959,10 +1944,9 @@ int _xvg_raster_glyph(
         FT_Outline_Translate(&glyph->outline, (FT_Pos)(x_offset * 64 + 0.5f), 0);
     if (lcd)
     {
-        // Sets the library's weights, read by every LCD render after it. Cheap: copies 5 bytes
-        const FT_LcdFilter filter =
-            xvg->lcd_filter == XVG_LCD_FILTER_5TAP ? FT_LCD_FILTER_DEFAULT : FT_LCD_FILTER_LIGHT;
-        err = FT_Library_SetLcdFilter(xvg->ft_lib, filter);
+        // Sets the library's weights, read by every LCD render after it. Cheap: copies 5 bytes. FreeType's own default
+        // is the 5-tap filter, which shows as an extra coloured column with gamma-correct blending
+        err = FT_Library_SetLcdFilter(xvg->ft_lib, FT_LCD_FILTER_LIGHT);
         XVG_ASSERT(!err);
     }
     err = FT_Render_Glyph(glyph, lcd ? FT_RENDER_MODE_LCD : FT_RENDER_MODE_NORMAL);
@@ -2889,7 +2873,6 @@ void xvg_init(XVG* xcl)
     xcl->ft_hinting     = XVG_FT_HINTING;
     xcl->ft_hinting_x   = false;
     xcl->text_aa        = XVG_TEXT_AA_RGB;
-    xcl->lcd_filter     = XVG_LCD_FILTER_LIGHT;
     xcl->subpixel_steps = 4;
 #ifdef __APPLE__
     xcl->text_gamma_light = 2.7f;
