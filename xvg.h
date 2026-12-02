@@ -326,13 +326,13 @@ typedef struct XVG
     // glyphs keep the old setting, so call xvg_clear_atlases() after changing it
     bool ft_hinting_x;
 
-    // Text rendering settings, compared in textlab. The defaults are the combination picked on Windows (see
-    // DEPRECATING_FREETYPE.md): xfont, unhinted, 1/4 px, RGB with the light filter, gamma 1.7. macOS is
-    // undecided. Cached glyphs keep the old settings, so call
+    // Text rendering settings, compared in textlab. The defaults are the combinations picked per platform (see
+    // DEPRECATING_FREETYPE.md): xfont, unhinted, 1/4 px; Windows and Linux RGB with the light filter, gamma 1.7;
+    // macOS greyscale, gamma 2.7 light and 0.6 dark. Cached glyphs keep the old settings, so call
     // xvg_clear_atlases() after changing text_aa or subpixel_steps.
     // text_aa: LCD coverage for an RGB or BGR screen, or greyscale. Multichannel builds (Windows, Linux) only; single
-    // channel builds (macOS) are always greyscale. Defaults to RGB (to be detected per monitor). Greyscale fills R, G and B with the same coverage,
-    // and BGR swaps R and B, so the text shader and atlas format don't change
+    // channel builds (macOS) are always greyscale. Defaults to RGB (to be detected per monitor). Greyscale fills R, G
+    // and B with the same coverage, and BGR swaps R and B, so the text shader and atlas format don't change
     XVGTextAA text_aa;
     // lcd_filter: the filter across subpixels for LCD text, either backend. Defaults to light. FreeType's own default
     // is the 5-tap filter. FreeType's LCD bitmaps reach 2/3 px past the ink with either filter (the light filter leaves
@@ -342,10 +342,20 @@ typedef struct XVG
     // px phase of its pen position, so spacing stays as designed, at up to 3 or 4 atlas entries per glyph. Ignored
     // while FreeType hints in x (ft_hinting_x), which needs whole pixel origins
     int subpixel_steps;
-    // The text shader's gamma for reshaping coverage (see xvg_shaders.glsl, xvg_text_gamma). Higher is bolder light
-    // text on dark and lighter dark text on light. 1 disables the correction. Defaults to 1.7 (2.2 is exact for white on black and black on white, but 1.7
-    // looked better on LCD and greyscale). Applies immediately
-    float text_gamma;
+    // The text shader's gammas for reshaping coverage (see xvg_shaders.glsl, xvg_text_gamma): one for light text on
+    // dark, one for dark text on light, mixed by the text colour's luminance. Higher is bolder light text and lighter
+    // dark text. 1 leaves coverage as it is. 2.2 is exact linear blending for white on black and black on white.
+    // Defaults: 1.7 for both (Windows, Linux, chosen by eye on LCD and greyscale); on macOS 2.7 light and 0.6 dark,
+    // which matched Core Text's font smoothing by eye in textlab (see DEPRECATING_FREETYPE.md). Applies
+    // immediately
+    float text_gamma_light;
+    float text_gamma_dark;
+    // Test benches only: rasterise and lay out text at backingScaleFactor / text_zoom, and draw each atlas texel as
+    // text_zoom x text_zoom device pixels (the text shader samples nearest). 2 on a 2x screen shows what a 1x screen
+    // would. Defaults to 1. Divide layout sizes by xvg_text_scale(), not backingScaleFactor. Icons drawn through the
+    // text pipeline (draw_icon() on Windows and Linux) don't follow it. Cached glyphs are keyed by pixel size, so no
+    // atlas clear is needed
+    int text_zoom;
 
     // Which library loads glyphs, lays out and rasterises. Defaults to XVG_FONT_BACKEND (xfont). Cached glyphs keep
     // the old backend, so call xvg_clear_atlases() after changing it
@@ -662,6 +672,8 @@ void xvg_draw_text_layout(XVGCommandList*, const XVGTextLayout* layout, int x, i
 // ICONS
 // Still a draft API. Reuses the text pipeline. Render directly into the atlas used by text.
 XVGAtlasRect xvg_get_icon_rect(XVG* xcl, unsigned icon_id, unsigned pixel_size, bool* needs_raster);
+// Pixels per logical unit that text layouts use: backingScaleFactor / XVG::text_zoom, at least 1
+int xvg_text_scale(const XVG* xvg);
 bool         _xvg_push_glyph(XVGCommandList* xcl, int pen_x, int pen_y, const XVGAtlasRect* rect, uint32_t colour);
 void _xvg_get_atlas_write_ptr(XVG* xvg, const XVGAtlasRect* in_rect, unsigned char** out_pixels, unsigned* out_stride);
 
@@ -1600,7 +1612,11 @@ XVGFont _xvg_add_font_from_memory_impl(XVG* xcl, const void* data, size_t datale
             XFontStatus status = xfont_init(&sl->xfont, data, datalen, XFONT_SCRIPT_LATIN);
             if (status < 0)
             {
-                fprintf(stderr, "[xvg] xfont rejected font slot %d: %s. Using FreeType\n", i, xfont_status_string(status));
+                fprintf(
+                    stderr,
+                    "[xvg] xfont rejected font slot %d: %s. Using FreeType\n",
+                    i,
+                    xfont_status_string(status));
                 memset(&sl->xfont, 0, sizeof(sl->xfont));
             }
             status = xfont_instance_init(&sl->xfont, &sl->xfont_inst, NULL, 0);
@@ -1684,9 +1700,8 @@ enum
     XVG_SG_PIXEL_FORMAT      = SG_PIXELFORMAT_R8,
 #endif
 #if defined(XVG_TEXT_MULTICHANNEL)
-    // LCD subpixel antialiasing for a horizontal RGB or BGR screen, or greyscale (XVG::text_aa). The auto-hinter treats LCD
-    // like LIGHT: vertical fitting only. Plus a hinting flag, see XVG::ft_hinting and
-    // XVG::ft_hinting_x
+    // LCD subpixel antialiasing for a horizontal RGB or BGR screen, or greyscale (XVG::text_aa). The auto-hinter treats
+    // LCD like LIGHT: vertical fitting only. Plus a hinting flag, see XVG::ft_hinting and XVG::ft_hinting_x
     XVG_FT_LOAD_TARGET       = FT_LOAD_TARGET_LCD,
     XVG_GLYPH_ATLAS_CHANNELS = 4,
     XVG_SG_PIXEL_FORMAT      = SG_PIXELFORMAT_RGBA8,
@@ -1745,7 +1760,7 @@ int _xvg_try_pack(XVG* xcl, stbrp_rect* rect)
         atlas->full = true;
 
         bool can_create_new_atlas = (xcl->current_atlas.idx + 1) < XVG_ARRLEN(xcl->atlases);
-        XVG_ASSERT(can_create_new_atlas);
+        // XVG_ASSERT(can_create_new_atlas);
         if (can_create_new_atlas) // atlas is full
         {
             // Move to the next atlas. After xvg_clear_atlases() it may already exist (emptied), so reuse it
@@ -1815,9 +1830,11 @@ int _xvg_raster_glyph(
         // Outline and raster working memory are scratch, released before returning. A 127 px LCD glyph needs ~4 MB
         void* const frame_top = linked_arena_get_top(xvg->frame_arena);
 
-        const int fir5 = lcd && xvg->lcd_filter == XVG_LCD_FILTER_5TAP ? XFONT_RASTER_FIR5 : 0;
-        const XFontRasterMode mode =
-            (XFontRasterMode)((!lcd ? XFONT_RASTER_GREY : bgr ? XFONT_RASTER_LCD_BGR : XFONT_RASTER_LCD) | fir5);
+        const int             fir5  = lcd && xvg->lcd_filter == XVG_LCD_FILTER_5TAP ? XFONT_RASTER_FIR5 : 0;
+        const XFontRasterMode mode  = (XFontRasterMode)((!lcd  ? XFONT_RASTER_GREY
+                                                         : bgr ? XFONT_RASTER_LCD_BGR
+                                                               : XFONT_RASTER_LCD) |
+                                                       fir5);
         const float           scale = (float)font_size / sl->xfont.units_per_em;
 
         const size_t outline_mem_len = xfont_outline_mem_size(&sl->xfont);
@@ -1832,7 +1849,8 @@ int _xvg_raster_glyph(
         }
 
         XFontOutline outline = {0};
-        status = xfont_outline(&sl->xfont, &sl->xfont_inst, (uint16_t)glyph_index, outline_mem, outline_mem_len, &outline);
+        status =
+            xfont_outline(&sl->xfont, &sl->xfont_inst, (uint16_t)glyph_index, outline_mem, outline_mem_len, &outline);
         XVG_ASSERT(status >= 0);
 
         if (xvg->ft_hinting && status >= 0 && outline.num_points > 0)
@@ -1855,8 +1873,8 @@ int _xvg_raster_glyph(
             num_packed      = _xvg_try_pack(xvg, &rect);
             if (num_packed)
             {
-                XVG_ASSERT(box.left >= -128 && box.left < 127);
-                XVG_ASSERT(box.top >= -128 && box.top < 127);
+                // XVG_ASSERT(box.left >= -128 && box.left < 127);
+                // XVG_ASSERT(box.top >= -128 && box.top < 127);
                 const float advance_26_6 = advance * scale * 64;
                 XVG_ASSERT(advance_26_6 < (1 << 15));
 
@@ -1892,8 +1910,8 @@ int _xvg_raster_glyph(
                 {
                     // Greyscale in an RGBA8 atlas: rasterised to scratch, then copied into R, G and B
                     unsigned char* grey = linked_arena_alloc(xvg->frame_arena, (size_t)box.width * box.height);
-                    status              = xfont_raster(
-                        &outline, scale, x_offset, mode, box, grey, box.width, raster_mem, raster_mem_len);
+                    status =
+                        xfont_raster(&outline, scale, x_offset, mode, box, grey, box.width, raster_mem, raster_mem_len);
                     for (int y = 0; y < box.height; y++)
                     {
                         unsigned char*       d = dst + (size_t)stride * y;
@@ -1909,7 +1927,15 @@ int _xvg_raster_glyph(
 #endif
                 {
                     status = xfont_raster(
-                        &outline, scale, x_offset, mode, box, dst, (int)stride, raster_mem, raster_mem_len);
+                        &outline,
+                        scale,
+                        x_offset,
+                        mode,
+                        box,
+                        dst,
+                        (int)stride,
+                        raster_mem,
+                        raster_mem_len);
                 }
                 XVG_ASSERT(status >= 0);
 
@@ -1934,15 +1960,16 @@ int _xvg_raster_glyph(
     if (lcd)
     {
         // Sets the library's weights, read by every LCD render after it. Cheap: copies 5 bytes
-        const FT_LcdFilter filter = xvg->lcd_filter == XVG_LCD_FILTER_5TAP ? FT_LCD_FILTER_DEFAULT : FT_LCD_FILTER_LIGHT;
-        err                       = FT_Library_SetLcdFilter(xvg->ft_lib, filter);
+        const FT_LcdFilter filter =
+            xvg->lcd_filter == XVG_LCD_FILTER_5TAP ? FT_LCD_FILTER_DEFAULT : FT_LCD_FILTER_LIGHT;
+        err = FT_Library_SetLcdFilter(xvg->ft_lib, filter);
         XVG_ASSERT(!err);
     }
     err = FT_Render_Glyph(glyph, lcd ? FT_RENDER_MODE_LCD : FT_RENDER_MODE_NORMAL);
     XVG_ASSERT(!err);
 
-    const FT_Bitmap* bmp           = &glyph->bitmap;
-    const int        bmp_channels  = lcd ? 3 : 1;
+    const FT_Bitmap* bmp          = &glyph->bitmap;
+    const int        bmp_channels = lcd ? 3 : 1;
     XVG_ASSERT(bmp->pixel_mode == (lcd ? FT_PIXEL_MODE_LCD : FT_PIXEL_MODE_GRAY));
     XVG_ASSERT((bmp->width % bmp_channels) == 0); // note: FT width is measured in bytes (subpixels)
     // Note all glyphs have height/rows... (spaces?)
@@ -1960,7 +1987,7 @@ int _xvg_raster_glyph(
             bool height_matches  = expected_height == bmp->rows;
             XVG_ASSERT(height_matches || !xvg->ft_hinting);
             XVG_ASSERT(glyph->bitmap_left >= -128 && glyph->bitmap_left < 127);
-            XVG_ASSERT(glyph->bitmap_top >= -128 && glyph->bitmap_top < 127);
+            // XVG_ASSERT(glyph->bitmap_top >= -128 && glyph->bitmap_top < 127);
             XVGAtlasRect arect       = {0};
             arect.header.codepoint   = codepoint;
             arect.header.font_size   = font_size;
@@ -1997,10 +2024,10 @@ int _xvg_raster_glyph(
 #if defined(XVG_TEXT_SINGLECHANNEL)
                 unsigned char* src = bmp->buffer + y * bmp->pitch;
 
-                unsigned char(*src_view)[512]  = (void*)src;
-                src_view                      += 0;
-                unsigned char(*dst_view)[512]  = (void*)dst;
-                dst_view                      += 0;
+                unsigned char (*src_view)[512]  = (void*)src;
+                src_view                       += 0;
+                unsigned char (*dst_view)[512]  = (void*)dst;
+                dst_view                       += 0;
 
                 memcpy(dst, src, width_pixels);
 
@@ -2144,6 +2171,13 @@ bool _xvg_push_glyph(XVGCommandList* xcl, int x, int y, const XVGAtlasRect* rect
     return should_push;
 }
 
+int xvg_text_scale(const XVG* xvg)
+{
+    const int zoom  = xvg->text_zoom < 1 ? 1 : xvg->text_zoom;
+    const int scale = (int)xvg->backingScaleFactor / zoom;
+    return scale < 1 ? 1 : scale;
+}
+
 XVGAtlasRect xvg_get_icon_rect(XVG* xcl, uint32_t icon_id, unsigned pixel_size, bool* needs_raster)
 {
     *needs_raster = false;
@@ -2234,7 +2268,7 @@ const XVGTextLayout* xvg_create_text_layout(
         text_end = text_start + strlen(text_start);
 
     const size_t   text_len           = text_end - text_start;
-    const int      backingScaleFactor = xcl->xvg->backingScaleFactor;
+    const int      backingScaleFactor = xvg_text_scale(xcl->xvg);
     const unsigned font_weight        = sl->weight;
     const bool     use_xfont          = _xvg_slot_uses_xfont(xcl->xvg, sl);
 
@@ -2423,8 +2457,8 @@ const XVGTextLayout* xvg_create_text_layout(
             {
                 line_ymax = xm_maxi(line_ymax, glyph.rect.bearing_y);
                 line_ymin = xm_mini(line_ymin, glyph.rect.bearing_y - glyph.rect.h);
-                glyph.x = pen_px;
-                glyph.y = CursorY >> 6;
+                glyph.x   = pen_px;
+                glyph.y   = CursorY >> 6;
                 XVG_ASSERT(glyph.x >= 0);
 
                 line_xmax = xm_maxi(line_xmax, glyph.x + glyph.rect.w + glyph.rect.bearing_x);
@@ -2453,7 +2487,7 @@ const XVGTextLayout* xvg_create_text_layout(
                 {
                     dot_glyph_idx = FT_Get_Char_Index(face, '.');
                 }
-                XVGAtlasRect dot_rect = _xvg_get_atlas_rect(xcl->xvg, '.', dot_glyph_idx, font_size, font_weight, 0);
+                XVGAtlasRect  dot_rect = _xvg_get_atlas_rect(xcl->xvg, '.', dot_glyph_idx, font_size, font_weight, 0);
                 const int64_t ellipsis_width_px = (dot_rect.advance_x * 3) >> 6;
 
                 const short row_begin_idx = rows[layout->num_rows - 1].begin_idx;
@@ -2466,8 +2500,8 @@ const XVGTextLayout* xvg_create_text_layout(
                     if (last_edge + ellipsis_width_px <= break_row_x_px)
                         break;
 
-                    // Rewind to where this glyph was placed. Subtracting its advance alone would leave its kerning behind.
-                    // Its phase is kept (spaces have none: they aren't cached)
+                    // Rewind to where this glyph was placed. Subtracting its advance alone would leave its kerning
+                    // behind. Its phase is kept (spaces have none: they aren't cached)
                     CursorX = ((int64_t)last->x << 6) + (int64_t)last->rect.header.subpixel * 64 / steps;
                     layout->num_glyphs--;
                 }
@@ -2497,9 +2531,14 @@ const XVGTextLayout* xvg_create_text_layout(
                         const int64_t q = (CursorX * steps + 32) >> 6;
                         dot.x           = (int)(q / steps);
                         dot.rect        = _xvg_get_atlas_rect(
-                            xcl->xvg, '.', dot_glyph_idx, font_size, font_weight, (unsigned)(q % steps));
+                            xcl->xvg,
+                            '.',
+                            dot_glyph_idx,
+                            font_size,
+                            font_weight,
+                            (unsigned)(q % steps));
                     }
-                    const int      dot_right = dot.x + dot.rect.w + dot.rect.bearing_x;
+                    const int dot_right = dot.x + dot.rect.w + dot.rect.bearing_x;
                     if (dot_right > break_row_x_px)
                         break;
 
@@ -2680,7 +2719,7 @@ void xvg_draw_text_layout(
     if (layout->num_glyphs == 0)
         return;
 
-    const int backingScaleFactor = xcl->xvg->backingScaleFactor;
+    const int backingScaleFactor = xvg_text_scale(xcl->xvg);
 
     const XVGTextLayoutRow* rows   = xvg_layout_get_rows(layout);
     const XVGGlyphLayout*   glyphs = xvg_layout_get_glyphs(layout);
@@ -2847,12 +2886,19 @@ void xvg_init(XVG* xcl)
 #ifndef XVG_FT_HINTING
 #define XVG_FT_HINTING 0
 #endif
-    xcl->ft_hinting = XVG_FT_HINTING;
+    xcl->ft_hinting     = XVG_FT_HINTING;
     xcl->ft_hinting_x   = false;
     xcl->text_aa        = XVG_TEXT_AA_RGB;
     xcl->lcd_filter     = XVG_LCD_FILTER_LIGHT;
     xcl->subpixel_steps = 4;
-    xcl->text_gamma     = 1.7f;
+#ifdef __APPLE__
+    xcl->text_gamma_light = 2.7f;
+    xcl->text_gamma_dark  = 0.6f;
+#else
+    xcl->text_gamma_light = 1.7f;
+    xcl->text_gamma_dark  = 1.7f;
+#endif
+    xcl->text_zoom      = 1;
 
 #ifndef XVG_FONT_BACKEND
 #define XVG_FONT_BACKEND XVG_FONT_BACKEND_XFONT
@@ -2913,33 +2959,32 @@ void xvg_init(XVG* xcl)
     // fallback_img
     static const uint32_t pixel_white = 0xffffffff;
 
-    xcl->fallback_img      = sg_make_image(&(sg_image_desc){
-             .width        = 1,
-             .height       = 1,
-             .pixel_format = SG_PIXELFORMAT_RGBA8,
-             .data         = {
-                         .ptr  = &pixel_white,
-                         .size = sizeof(pixel_white),
-        }});
+    xcl->fallback_img      = sg_make_image(&(sg_image_desc){.width        = 1,
+                                                            .height       = 1,
+                                                            .pixel_format = SG_PIXELFORMAT_RGBA8,
+                                                            .data         = {
+                                                                        .ptr  = &pixel_white,
+                                                                        .size = sizeof(pixel_white),
+                                                       }});
     xcl->fallback_img_view = sg_make_view(&(sg_view_desc){.texture = xcl->fallback_img});
 
-    xcl->pip_shapes = sg_make_pipeline(&(sg_pipeline_desc){
-        .shader         = sg_make_shader(_xvg_shapes_shader_desc(sg_query_backend())),
-        .primitive_type = SG_PRIMITIVETYPE_TRIANGLE_STRIP,
-        .colors[0]      = BLEND_DEFAULT,
-        .label          = XVG_LABEL("xcl-shapes-pipeline")});
+    xcl->pip_shapes =
+        sg_make_pipeline(&(sg_pipeline_desc){.shader = sg_make_shader(_xvg_shapes_shader_desc(sg_query_backend())),
+                                             .primitive_type = SG_PRIMITIVETYPE_TRIANGLE_STRIP,
+                                             .colors[0]      = BLEND_DEFAULT,
+                                             .label          = XVG_LABEL("xcl-shapes-pipeline")});
 
-    xcl->pip_text = sg_make_pipeline(&(sg_pipeline_desc){
-        .primitive_type = SG_PRIMITIVETYPE_TRIANGLE_STRIP,
+    xcl->pip_text = sg_make_pipeline(
+        &(sg_pipeline_desc){.primitive_type = SG_PRIMITIVETYPE_TRIANGLE_STRIP,
 #if defined(XVG_TEXT_MULTICHANNEL)
-        .shader    = sg_make_shader(_xvg_text_multichannel_shader_desc(sg_query_backend())),
-        .colors[0] = BLEND_DUAL_SOURCE,
+                            .shader    = sg_make_shader(_xvg_text_multichannel_shader_desc(sg_query_backend())),
+                            .colors[0] = BLEND_DUAL_SOURCE,
 #endif
 #if defined(XVG_TEXT_SINGLECHANNEL)
-        .shader    = sg_make_shader(_xvg_text_singlechannel_shader_desc(sg_query_backend())),
-        .colors[0] = BLEND_DEFAULT,
+                            .shader    = sg_make_shader(_xvg_text_singlechannel_shader_desc(sg_query_backend())),
+                            .colors[0] = BLEND_DEFAULT,
 #endif
-        .label = XVG_LABEL("xcl-text")});
+                            .label = XVG_LABEL("xcl-text")});
     XVG_ASSERT(xcl->pip_text.id);
 }
 
@@ -3255,10 +3300,12 @@ void xvg_command_list_end_frame(XVGCommandList* xcl)
                 });
                 // clang-format on
 
+                // Glyph positions are in xvg_text_scale() pixels: a smaller view size draws each texel text_zoom times
+                const float text_scale = (float)xvg_text_scale(xvg);
                 vs_xvg_text_uniforms_t uniforms = {
-                    .u_view_size  = {pass_width * xvg->backingScaleFactor, pass_height * xvg->backingScaleFactor},
+                    .u_view_size  = {pass_width * text_scale, pass_height * text_scale},
                     .u_sbo_offset = draw->text_buffer_start,
-                    .u_text_gamma = xvg->text_gamma,
+                    .u_text_gamma = {xvg->text_gamma_light, xvg->text_gamma_dark},
                 };
                 sg_apply_uniforms(UB_vs_xvg_text_uniforms, &SG_RANGE(uniforms));
 

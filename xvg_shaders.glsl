@@ -714,14 +714,14 @@ layout(binding=0) readonly buffer vs_xvg_text_buffer {
 layout(binding=0) uniform vs_xvg_text_uniforms {
     vec2  u_view_size;
     int   u_sbo_offset;
-    float u_text_gamma; // XVG::text_gamma, see xvg_text_gamma below
+    vec2  u_text_gamma; // XVG::text_gamma_light, XVG::text_gamma_dark, see xvg_text_gamma below
 };
 
 out vec2 texcoord;
 out flat uint atlas_idx;
 out flat vec4 colour;
 out flat float text_luma;
-out flat float text_gamma;
+out flat vec2 text_gamma;
 
 void main() {
     xvg_text obj = vtx[gl_InstanceIndex + u_sbo_offset];
@@ -773,12 +773,13 @@ void main() {
 //   light text on dark: cov' = cov^(1/gamma)           (exact for white on black)
 //   dark text on light: cov' = 1 - (1 - cov)^(1/gamma) (exact for black on white)
 // and mix the two by the text's luminance. Assumes the background contrasts with the text.
-// 'gamma' is XVG::text_gamma: 1.7 by default, 1.0 disables the correction
+// 'gamma' is (XVG::text_gamma_light, XVG::text_gamma_dark): the first curve's and the second's. 1.0 leaves coverage
+// as it is
 @block xvg_text_gamma
-vec3 xvg_text_coverage(vec3 cov, float text_luma, float gamma)
+vec3 xvg_text_coverage(vec3 cov, float text_luma, vec2 gamma)
 {
-    vec3 light = pow(cov, vec3(1.0 / gamma));
-    vec3 dark  = vec3(1.0) - pow(vec3(1.0) - cov, vec3(1.0 / gamma));
+    vec3 light = pow(cov, vec3(1.0 / gamma.x));
+    vec3 dark  = vec3(1.0) - pow(vec3(1.0) - cov, vec3(1.0 / gamma.y));
     return mix(dark, light, text_luma);
 }
 @end
@@ -799,7 +800,7 @@ in vec2 texcoord;
 in flat uint atlas_idx;
 in flat vec4 colour;
 in flat float text_luma;
-in flat float text_gamma;
+in flat vec2 text_gamma;
 
 out vec4 frag_colour;
 
@@ -846,7 +847,7 @@ in vec2 texcoord;
 in flat uint atlas_idx;
 in flat vec4 colour;
 in flat float text_luma;
-in flat float text_gamma;
+in flat vec2 text_gamma;
 
 layout(location=0, index=0) out vec4 src;
 layout(location=0, index=1) out vec4 src1;
