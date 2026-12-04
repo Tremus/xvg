@@ -39,14 +39,6 @@
 #define XVG_ASSERT(cond) assert(cond)
 #endif
 
-#if !defined(XVG_TEXT_SINGLECHANNEL) || !defined(XVG_TEXT_MULTICHANNEL)
-#ifdef __APPLE__
-#define XVG_TEXT_SINGLECHANNEL
-#else // Windows & Linux
-#define XVG_TEXT_MULTICHANNEL
-#endif
-#endif // XVG_TEXT_SINGLECHANNEL || XVG_TEXT_MULTICHANNEL
-
 typedef enum XVGShapeType
 {
     XVG_SHAPE_RECTANGLE, // With sharp corners
@@ -152,13 +144,12 @@ typedef struct XVGFontSlot
     int        xfont_hints_weight;
 } XVGFontSlot;
 
-// How text is antialiased, for the screen's subpixel layout (XVG::text_aa)
-typedef enum XVGTextAA
+typedef enum XVGTextRasterType
 {
-    XVG_TEXT_AA_RGB  = 0, // LCD subpixel coverage for a horizontal RGB stripe screen
-    XVG_TEXT_AA_BGR  = 1, // LCD subpixel coverage for a horizontal BGR stripe screen
-    XVG_TEXT_AA_GREY = 2, // Greyscale, for screens without stripes (many OLEDs) or of unknown layout
-} XVGTextAA;
+    XVG_TEXT_RASTER_GREY = 0,
+    XVG_TEXT_RASTER_RGB  = 1, // For RGB layout LCD screens
+    XVG_TEXT_RASTER_BGR  = 2, // For BGR layout LCD screens
+} XVGTextRasterType;
 
 // Used to identify a unique glyph.
 typedef union XVGAtlasRectHeader
@@ -300,42 +291,19 @@ typedef struct XVG
     // In theory we could support 16 (a typical hardware limit), but I've arbitrarily chosen 8
     XVGAtlas atlases[8];
 
-    // true: vertical-only hinting (xfont_hint: blue zones snap to whole pixels). false: unhinted outlines. Defaults to
-    // XVG_V_HINTING (off: with subpixel positioning, unhinted looked better). Cached glyphs keep the old setting, so
-    // call xvg_clear_atlases() after changing it
-    bool v_hinting;
-
-    // Text rendering settings, compared in textlab. The defaults are the combinations picked per platform (see
-    // DEPRECATING_FREETYPE.md): xfont, unhinted, 1/4 px; Windows and Linux RGB with the light filter, gamma 1.7;
-    // macOS greyscale, gamma 2.7 light and 0.6 dark. Cached glyphs keep the old settings, so call
-    // xvg_clear_atlases() after changing text_aa or subpixel_steps.
-    // text_aa: LCD coverage for an RGB or BGR screen, or greyscale. Multichannel builds (Windows, Linux) only; single
-    // channel builds (macOS) are always greyscale. Defaults to RGB (to be detected per monitor). Greyscale fills R, G
-    // and B with the same coverage, and BGR swaps R and B, so the text shader and atlas format don't change
-    XVGTextAA text_aa;
-    // 1: glyphs are placed on whole pixels. 3 or 4 (the default): each glyph is rasterised at the nearest 1/3 or 1/4
-    // px phase of its pen position, so spacing stays as designed, at up to 3 or 4 atlas entries per glyph
+    
+    XVGTextRasterType _text_raster_type; // Set using xvg_set_text_raster_type()
+    // Number of pixels to place glyphs on. 1 = 1 pixel.
+    // Defaults to 4, as it looks better and mostly eliminates the need for horizontal hinting
     int subpixel_steps;
-    // The text shader's gammas for reshaping coverage (see xvg_shaders.glsl, xvg_text_gamma): one for light text on
-    // dark, one for dark text on light, mixed by the text colour's luminance. Higher is bolder light text and lighter
-    // dark text. 1 leaves coverage as it is. 2.2 is exact linear blending for white on black and black on white.
-    // Defaults: 1.7 for both (Windows, Linux, chosen by eye on LCD and greyscale); on macOS 2.7 light and 0.6 dark,
-    // which matched Core Text's font smoothing by eye in textlab (see DEPRECATING_FREETYPE.md). Applies
-    // immediately
+    // Vertical hinting. Generally doesn't look great. defaults to off
+    bool v_hinting;
+    // The text shader's gammas for reshaping coverage
     float text_gamma_light;
     float text_gamma_dark;
-    // Test benches only: rasterise and lay out text at backingScaleFactor / text_zoom, and draw each atlas texel as
-    // text_zoom x text_zoom device pixels (the text shader samples nearest). 2 on a 2x screen shows what a 1x screen
-    // would. Defaults to 1. Divide layout sizes by xvg_text_scale(), not backingScaleFactor. Icons drawn through the
-    // text pipeline (draw_icon() on Windows and Linux) don't follow it. Cached glyphs are keyed by pixel size, so no
-    // atlas clear is needed
-    int text_zoom;
 
-    // Test benches only (textlab draws FreeType's glyphs through XVG this way). While true, a glyph missing from the
-    // atlas isn't rasterised: its key goes into glyph_misses (once each, while there's room) and layout gets an
-    // undrawn rect with xfont's advance, as wide as that advance. The caller rasterises the misses itself, adds them
-    // with xvg_add_glyph() and sets num_glyph_misses to 0. Their advances move later pens, so a page can take a few
-    // frames to stop missing
+    int text_zoom; // Used to zoom text in test programs. Please ignore
+
     bool               record_glyph_misses;
     int                num_glyph_misses;
     XVGAtlasRectHeader glyph_misses[1024];
@@ -346,7 +314,8 @@ typedef struct XVG
     sg_view    fallback_img_view;
 
     sg_pipeline pip_shapes;
-    sg_pipeline pip_text;
+    sg_pipeline pip_text_grey; // R8 atlases, normal alpha blending
+    sg_pipeline pip_text_lcd;  // RGBA8 atlases, dual-source blending. id 0 when the backend doesn't support it
 } XVG;
 
 // Commands
@@ -471,8 +440,12 @@ typedef struct XVGCommandList
 // If you need more, consider using a custom shader
 _Static_assert(XVG_LINE_SEGMENTS_CAPACITY <= (1 << 16) - 1, "It's not going to fit!");
 
-void xvg_init(XVG*);
+void xvg_init(XVG*, XVGTextRasterType raster_type);
 void xvg_deinit(XVG*);
+// Sets the raster mode. XVG currently doesn't support using mixed LCD + greyscale text. Pick one, and switch at the
+// beginning of the next frame
+// [WARNING] This wipes all text atlases!
+void xvg_set_text_raster_type(XVG*, XVGTextRasterType);
 
 // num_xxx sets the max length of the respective buffers
 // Pass num_xxx = 0 to set defaults
@@ -653,9 +626,15 @@ void xvg_draw_text_layout(XVGCommandList*, const XVGTextLayout* layout, int x, i
 XVGAtlasRect xvg_get_icon_rect(XVG* xcl, unsigned icon_id, unsigned pixel_size, bool* needs_raster);
 // Pixels per logical unit that text layouts use: backingScaleFactor / XVG::text_zoom, at least 1
 int xvg_text_scale(const XVG* xvg);
+// LCD (RGB/BGR) text: RGBA8 atlases and dual-source blending. Otherwise greyscale: R8 atlases
+static bool xvg_text_lcd(const XVG* xvg) { return xvg->_text_raster_type != XVG_TEXT_RASTER_GREY; }
+// The backend has dual-source blending, so XVG_TEXT_RASTER_RGB and XVG_TEXT_RASTER_BGR are available
+static bool xvg_text_lcd_supported(const XVG* xvg) { return xvg->pip_text_lcd.id != 0; }
+// Bytes per atlas pixel: 4 (RGBA8) for LCD text, 1 (R8) for greyscale
+static int xvg_atlas_channels(const XVG* xvg) { return xvg_text_lcd(xvg) ? 4 : 1; }
 // Test benches only, see XVG::record_glyph_misses. Caches a glyph rasterised elsewhere under 'key' (as logged in
 // glyph_misses; atlas_idx is ignored), with its bitmap's size and bearings in pixels and its advance in 26.6 px. Write
-// its pixels through _xvg_get_atlas_write_ptr() (XVG_GLYPH_ATLAS_CHANNELS bytes per pixel, linear coverage) when the
+// its pixels through _xvg_get_atlas_write_ptr() (xvg_atlas_channels() bytes per pixel, linear coverage) when the
 // returned rect's header.atlas_idx != 0. Glyphs without ink (w or h 0) are cached without pixels. All atlases full:
 // returns a zeroed rect
 XVGAtlasRect xvg_add_glyph(XVG* xvg, XVGAtlasRectHeader key, int w, int h, int bearing_x, int bearing_y, int advance_x);
@@ -1627,16 +1606,6 @@ bool xvg_set_font_ex(XVG* xvg, XVGFont font, int weight)
 //    ╚═╝   ╚══════╝╚═╝  ╚═╝   ╚═╝
 enum
 {
-#if defined(XVG_TEXT_SINGLECHANNEL)
-    XVG_GLYPH_ATLAS_CHANNELS = 1,
-    XVG_SG_PIXEL_FORMAT      = SG_PIXELFORMAT_R8,
-#endif
-#if defined(XVG_TEXT_MULTICHANNEL)
-    // LCD subpixel antialiasing for a horizontal RGB or BGR screen, or greyscale (XVG::text_aa)
-    XVG_GLYPH_ATLAS_CHANNELS = 4,
-    XVG_SG_PIXEL_FORMAT      = SG_PIXELFORMAT_RGBA8,
-#endif
-
     // Atlases are packed in 2x2 px cells so a rect's x and y fit in 8 bits (XVGAtlasRect, the text shader's
     // atlas_coords) while the atlas is 512 px. w and h stay in pixels. A rect spans ceil((w + 1) / 2) cells, leaving at
     // least 1 px of padding right and below. The vertex shader multiplies x and y by XVG_ATLAS_CELL
@@ -1644,7 +1613,6 @@ enum
     XVG_ATLAS_CELLS      = 256,
     XVG_ATLAS_WIDTH      = XVG_ATLAS_CELLS * XVG_ATLAS_CELL,
     XVG_ATLAS_HEIGHT     = XVG_ATLAS_WIDTH,
-    XVG_ATLAS_ROW_STRIDE = XVG_ATLAS_WIDTH * XVG_GLYPH_ATLAS_CHANNELS,
     // Largest font size in pixels: XVGAtlasRect's w and h are 8 bit
     XVG_MAX_FONT_SIZE = 127,
 };
@@ -1669,17 +1637,17 @@ void _xvg_atlas_mark_dirty(XVGAtlas* atlas, const XVGAtlasRect* rect)
     }
 }
 
-XVGAtlas _xvg_create_new_atlas()
+XVGAtlas _xvg_create_new_atlas(XVG* xvg)
 {
     sg_image img = sg_make_image(&(sg_image_desc){
         .width          = XVG_ATLAS_WIDTH,
         .height         = XVG_ATLAS_HEIGHT,
-        .pixel_format   = XVG_SG_PIXEL_FORMAT,
+        .pixel_format   = xvg_text_lcd(xvg) ? SG_PIXELFORMAT_RGBA8 : SG_PIXELFORMAT_R8,
         .usage.copy_dst = true,
     });
     XVG_ASSERT(img.id);
 
-    const size_t img_size = XVG_ATLAS_HEIGHT * XVG_ATLAS_ROW_STRIDE;
+    const size_t img_size = (size_t)XVG_ATLAS_HEIGHT * XVG_ATLAS_WIDTH * xvg_atlas_channels(xvg);
 
     XVGAtlas atlas = {
         .img_view = sg_make_view(&(sg_view_desc){.texture.image = img}),
@@ -1722,7 +1690,7 @@ int _xvg_try_pack(XVG* xcl, stbrp_rect* rect)
             xcl->current_atlas.idx++;
             atlas = xcl->atlases + xcl->current_atlas.idx;
             if (atlas->img_data == NULL)
-                *atlas = _xvg_create_new_atlas();
+                *atlas = _xvg_create_new_atlas(xcl);
 
             // Clear rectpack
             memset(&xcl->current_atlas.rectpack_ctx, 0, sizeof(xcl->current_atlas.rectpack_ctx));
@@ -1746,10 +1714,16 @@ void _xvg_get_atlas_write_ptr(XVG* xvg, const XVGAtlasRect* in_rect, unsigned ch
     unsigned idx = in_rect->header.atlas_idx;
     idx          = xm_clampf(idx, 1, XVG_ARRLEN(xvg->atlases) + 1);
 
-    XVGAtlas*      atlas  = xvg->atlases + idx - 1;
-    unsigned char* dst    = atlas->img_data + in_rect->y * XVG_ATLAS_CELL * XVG_ATLAS_ROW_STRIDE +
-                            in_rect->x * XVG_ATLAS_CELL * XVG_GLYPH_ATLAS_CHANNELS;
-    unsigned       stride = XVG_ATLAS_ROW_STRIDE;
+    const int      channels = xvg_atlas_channels(xvg);
+    const unsigned stride   = XVG_ATLAS_WIDTH * channels;
+    XVGAtlas*      atlas    = xvg->atlases + idx - 1;
+    unsigned char* dst      = atlas->img_data + in_rect->y * XVG_ATLAS_CELL * stride +
+                              in_rect->x * XVG_ATLAS_CELL * channels;
+    // Fires when XVG::_text_raster_type was written directly instead of through xvg_set_text_raster_type(), so the atlas is the other
+    // format and these writes would overrun it
+    XVG_ASSERT(
+        sg_query_image_pixelformat(sg_query_view_desc(atlas->img_view).texture.image) ==
+        (channels == 4 ? SG_PIXELFORMAT_RGBA8 : SG_PIXELFORMAT_R8));
     if (out_pixels != NULL)
         *out_pixels = dst;
     if (out_stride != NULL)
@@ -1774,18 +1748,14 @@ int _xvg_raster_glyph(
         return num_packed;
 
     const float x_offset = subpixel ? (float)subpixel / xvg->subpixel_steps : 0;
-#if defined(XVG_TEXT_SINGLECHANNEL)
-    const bool lcd = false, bgr = false;
-#else
-    const bool lcd = xvg->text_aa != XVG_TEXT_AA_GREY;
-    const bool bgr = xvg->text_aa == XVG_TEXT_AA_BGR;
-#endif
+    const bool is_lcd = xvg_text_lcd(xvg);
+    const bool is_bgr = xvg->_text_raster_type == XVG_TEXT_RASTER_BGR;
 
     {
         // Outline and raster working memory are scratch, released before returning. A 127 px LCD glyph needs ~4 MB
         void* const frame_top = linked_arena_get_top(xvg->frame_arena);
 
-        const XFontRasterMode mode  = !lcd ? XFONT_RASTER_GREY : bgr ? XFONT_RASTER_LCD_BGR : XFONT_RASTER_LCD;
+        const XFontRasterMode mode  = !is_lcd ? XFONT_RASTER_GREY : is_bgr ? XFONT_RASTER_LCD_BGR : XFONT_RASTER_LCD;
         const float           scale = (float)font_size / sl->xfont.units_per_em;
 
         const size_t outline_mem_len = xfont_outline_mem_size(&sl->xfont);
@@ -1856,38 +1826,16 @@ int _xvg_raster_glyph(
 
                 const size_t raster_mem_len = xfont_raster_mem_size(box, mode);
                 void*        raster_mem     = linked_arena_alloc(xvg->frame_arena, raster_mem_len);
-#if defined(XVG_TEXT_MULTICHANNEL)
-                if (!lcd)
-                {
-                    // Greyscale in an RGBA8 atlas: rasterised to scratch, then copied into R, G and B
-                    unsigned char* grey = linked_arena_alloc(xvg->frame_arena, (size_t)box.width * box.height);
-                    status =
-                        xfont_raster(&outline, scale, x_offset, mode, box, grey, box.width, raster_mem, raster_mem_len);
-                    for (int y = 0; y < box.height; y++)
-                    {
-                        unsigned char*       d = dst + (size_t)stride * y;
-                        const unsigned char* s = grey + (size_t)box.width * y;
-                        for (int x = 0; x < box.width; x++, d += XVG_GLYPH_ATLAS_CHANNELS)
-                        {
-                            d[0] = d[1] = d[2] = s[x];
-                            d[3]               = 0;
-                        }
-                    }
-                }
-                else
-#endif
-                {
-                    status = xfont_raster(
-                        &outline,
-                        scale,
-                        x_offset,
-                        mode,
-                        box,
-                        dst,
-                        (int)stride,
-                        raster_mem,
-                        raster_mem_len);
-                }
+                status                      = xfont_raster(
+                    &outline,
+                    scale,
+                    x_offset,
+                    mode,
+                    box,
+                    dst,
+                    (int)stride,
+                    raster_mem,
+                    raster_mem_len);
                 XVG_ASSERT(status >= 0);
 
                 _xvg_atlas_mark_dirty(atlas, &arect);
@@ -2744,9 +2692,14 @@ void xvg_draw_text(
     xvg_draw_text_ex(xcl, x, y, text_start, text_end, font_size, alignment, 0, colour, 0, 1);
 }
 
-void xvg_init(XVG* xcl)
+void xvg_init(XVG* xcl, XVGTextRasterType _text_raster_type)
 {
-    xcl->arena       = linked_arena_create(0); // 0.5mb
+    // Dual-source blending is optional on WebGPU (WGPUFeatureName_DualSourceBlending); without it, greyscale. The LCD
+    // pipeline is only made when supported, so xvg_text_lcd_supported() reads it from pip_text_lcd
+    const sg_features features = sg_query_features();
+    xcl->_text_raster_type               = features.dual_source_blending ? _text_raster_type : XVG_TEXT_RASTER_GREY;
+
+    xcl->arena      = linked_arena_create(0); // 0.5mb
     xcl->frame_arena = linked_arena_create(0);
 
     xcl->backingScaleFactor = 1;
@@ -2759,7 +2712,6 @@ void xvg_init(XVG* xcl)
 #define XVG_V_HINTING 0
 #endif
     xcl->v_hinting     = XVG_V_HINTING;
-    xcl->text_aa        = XVG_TEXT_AA_RGB;
     xcl->subpixel_steps = 4;
 #ifdef __APPLE__
     xcl->text_gamma_light = 2.7f;
@@ -2791,7 +2743,7 @@ void xvg_init(XVG* xcl)
     // Text
     xarr_setcap(xcl->atlas_rects, 256);
     xarr_setlen(xcl->atlas_rects, 0);
-    xcl->atlases[0] = _xvg_create_new_atlas();
+    xcl->atlases[0] = _xvg_create_new_atlas(xcl);
     xarr_setlen(xcl->current_atlas.nodes, (XVG_ATLAS_CELLS * 2));
 
     stbrp_init_target(
@@ -2836,18 +2788,52 @@ void xvg_init(XVG* xcl)
                                              .colors[0]      = BLEND_DEFAULT,
                                              .label          = XVG_LABEL("xcl-shapes-pipeline")});
 
-    xcl->pip_text = sg_make_pipeline(
-        &(sg_pipeline_desc){.primitive_type = SG_PRIMITIVETYPE_TRIANGLE_STRIP,
-#if defined(XVG_TEXT_MULTICHANNEL)
-                            .shader    = sg_make_shader(_xvg_text_multichannel_shader_desc(sg_query_backend())),
-                            .colors[0] = BLEND_DUAL_SOURCE,
-#endif
-#if defined(XVG_TEXT_SINGLECHANNEL)
-                            .shader    = sg_make_shader(_xvg_text_singlechannel_shader_desc(sg_query_backend())),
-                            .colors[0] = BLEND_DEFAULT,
-#endif
-                            .label = XVG_LABEL("xcl-text")});
-    XVG_ASSERT(xcl->pip_text.id);
+    xcl->pip_text_grey = sg_make_pipeline(&(sg_pipeline_desc){
+        .shader         = sg_make_shader(_xvg_text_singlechannel_shader_desc(sg_query_backend())),
+        .primitive_type = SG_PRIMITIVETYPE_TRIANGLE_STRIP,
+        .colors[0]      = BLEND_DEFAULT,
+        .label          = XVG_LABEL("xcl-text-grey"),
+    });
+    XVG_ASSERT(xcl->pip_text_grey.id);
+
+    if (features.dual_source_blending)
+    {
+        xcl->pip_text_lcd = sg_make_pipeline(&(sg_pipeline_desc){
+            .shader         = sg_make_shader(_xvg_text_multichannel_shader_desc(sg_query_backend())),
+            .primitive_type = SG_PRIMITIVETYPE_TRIANGLE_STRIP,
+            .colors[0]      = BLEND_DUAL_SOURCE,
+            .label          = XVG_LABEL("xcl-text-lcd"),
+        });
+        XVG_ASSERT(xcl->pip_text_lcd.id);
+    }
+}
+
+void xvg_set_text_raster_type(XVG* xvg, XVGTextRasterType _text_raster_type)
+{
+    const int prev_channels = xvg_atlas_channels(xvg);
+    xvg->_text_raster_type            = xvg_text_lcd_supported(xvg) ? _text_raster_type : XVG_TEXT_RASTER_GREY;
+
+    const int channels = xvg_atlas_channels(xvg);
+    if (channels != prev_channels)
+    {
+        // The atlas format changed: destroy every atlas, then make the first again. _xvg_try_pack() makes the rest
+        // as they fill, as it does after xvg_init()
+        for (int i = 0; i < XVG_ARRLEN(xvg->atlases); i++)
+        {
+            XVGAtlas* atlas = &xvg->atlases[i];
+            if (atlas->img_data)
+            {
+                const sg_view_desc view = sg_query_view_desc(atlas->img_view);
+                sg_destroy_view(atlas->img_view);
+                sg_destroy_image(view.texture.image);
+                sg_destroy_buffer(atlas->staging);
+                XVG_FREE(atlas->img_data);
+                memset(atlas, 0, sizeof(*atlas));
+            }
+        }
+        xvg->atlases[0] = _xvg_create_new_atlas(xvg);
+    }
+    xvg_clear_atlases(xvg);
 }
 
 void xvg_deinit(XVG* xcl)
@@ -2941,7 +2927,7 @@ void xvg_clear_atlases(XVG* xcl)
         XVGAtlas* atlas = &xcl->atlases[i];
         if (atlas->img_data)
         {
-            memset(atlas->img_data, 0, XVG_ATLAS_HEIGHT * XVG_ATLAS_ROW_STRIDE);
+            memset(atlas->img_data, 0, (size_t)XVG_ATLAS_HEIGHT * XVG_ATLAS_WIDTH * xvg_atlas_channels(xcl));
             atlas->dirty_y0 = 0;
             atlas->dirty_y1 = XVG_ATLAS_HEIGHT;
             atlas->full     = false;
@@ -2963,6 +2949,7 @@ void xvg_end_frame(XVG* xcl)
     linked_arena_release(xcl->arena, xcl->arena_top);
     xcl->arena_top = NULL;
 
+    const size_t row_stride = (size_t)XVG_ATLAS_WIDTH * xvg_atlas_channels(xcl);
     for (int i = 0; i < XVG_ARRLEN(xcl->atlases); i++)
     {
         XVGAtlas* atlas = &xcl->atlases[i];
@@ -2975,14 +2962,14 @@ void xvg_end_frame(XVG* xcl)
             const int    num_rows   = atlas->dirty_y1 - y0;
             sg_view_desc desc       = sg_query_view_desc(atlas->img_view);
             sg_write_buffer_transient(&(sg_write_buffer_desc){
-                .src.data   = {.ptr = atlas->img_data + (size_t)y0 * XVG_ATLAS_ROW_STRIDE,
-                               .size = (size_t)num_rows * XVG_ATLAS_ROW_STRIDE},
+                .src.data   = {.ptr = atlas->img_data + (size_t)y0 * row_stride,
+                               .size = (size_t)num_rows * row_stride},
                 .dst.buffer = atlas->staging,
             });
             sg_copy_buffer_to_image(&(sg_copy_buffer_to_image_desc){
                 .src = {.buffer          = atlas->staging,
-                        .bytes_per_row   = XVG_ATLAS_ROW_STRIDE,
-                        .bytes_per_slice = num_rows * XVG_ATLAS_ROW_STRIDE},
+                        .bytes_per_row   = (int)row_stride,
+                        .bytes_per_slice = (int)(num_rows * row_stride)},
                 .dst = {.image = desc.texture.image, .y = y0},
                 .size = {.width = XVG_ATLAS_WIDTH, .height = num_rows, .num_slices = 1},
             });
@@ -3152,7 +3139,7 @@ void xvg_command_list_end_frame(XVGCommandList* xcl)
             XVG_ASSERT(num_text >= 0);
             if (num_text)
             {
-                sg_apply_pipeline(xvg->pip_text);
+                sg_apply_pipeline(xvg_text_lcd(xvg) ? xvg->pip_text_lcd : xvg->pip_text_grey);
                 // clang-format off
                 sg_apply_bindings(&(sg_bindings){
                     .views[VIEW_vs_xvg_text_buffer] = xcl->text_sbv,

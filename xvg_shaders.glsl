@@ -760,10 +760,6 @@ void main() {
     // Rec. 709 weights on the sRGB-encoded colour. Picks the coverage curve in xvg_text_coverage(), once per glyph
     text_luma = dot(colour.rgb, vec3(0.2126, 0.7152, 0.0722));
     text_gamma = u_text_gamma;
-#ifdef XVG_TEXT_MULTICHANNEL
-    // Pre multiply alpha
-    colour.rgb *= colour.a;
-#endif
 }
 @end
 
@@ -879,7 +875,8 @@ void main() {
 
     pixel_coverages.rgb = xvg_text_coverage(pixel_coverages.rgb, text_luma, text_gamma);
 
-    src = colour * vec4(pixel_coverages.rgb, 1);
+    // Premultiplied alpha
+    src = vec4(colour.rgb * colour.a, colour.a) * vec4(pixel_coverages.rgb, 1);
 	src1 = vec4(colour.a * pixel_coverages.rgb, colour.a);
 }
 @end
