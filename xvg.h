@@ -627,11 +627,11 @@ XVGAtlasRect xvg_get_icon_rect(XVG* xcl, unsigned icon_id, unsigned pixel_size, 
 // Pixels per logical unit that text layouts use: backingScaleFactor / XVG::text_zoom, at least 1
 int xvg_text_scale(const XVG* xvg);
 // LCD (RGB/BGR) text: RGBA8 atlases and dual-source blending. Otherwise greyscale: R8 atlases
-static bool xvg_text_lcd(const XVG* xvg) { return xvg->_text_raster_type != XVG_TEXT_RASTER_GREY; }
+static bool xvg_is_text_lcd(const XVG* xvg) { return xvg->_text_raster_type != XVG_TEXT_RASTER_GREY; }
 // The backend has dual-source blending, so XVG_TEXT_RASTER_RGB and XVG_TEXT_RASTER_BGR are available
-static bool xvg_text_lcd_supported(const XVG* xvg) { return xvg->pip_text_lcd.id != 0; }
+static bool xvg_is_text_lcd_supported(const XVG* xvg) { return xvg->pip_text_lcd.id != 0; }
 // Bytes per atlas pixel: 4 (RGBA8) for LCD text, 1 (R8) for greyscale
-static int xvg_atlas_channels(const XVG* xvg) { return xvg_text_lcd(xvg) ? 4 : 1; }
+static int xvg_atlas_channels(const XVG* xvg) { return xvg_is_text_lcd(xvg) ? 4 : 1; }
 // Test benches only, see XVG::record_glyph_misses. Caches a glyph rasterised elsewhere under 'key' (as logged in
 // glyph_misses; atlas_idx is ignored), with its bitmap's size and bearings in pixels and its advance in 26.6 px. Write
 // its pixels through _xvg_get_atlas_write_ptr() (xvg_atlas_channels() bytes per pixel, linear coverage) when the
@@ -1642,7 +1642,7 @@ XVGAtlas _xvg_create_new_atlas(XVG* xvg)
     sg_image img = sg_make_image(&(sg_image_desc){
         .width          = XVG_ATLAS_WIDTH,
         .height         = XVG_ATLAS_HEIGHT,
-        .pixel_format   = xvg_text_lcd(xvg) ? SG_PIXELFORMAT_RGBA8 : SG_PIXELFORMAT_R8,
+        .pixel_format   = xvg_is_text_lcd(xvg) ? SG_PIXELFORMAT_RGBA8 : SG_PIXELFORMAT_R8,
         .usage.copy_dst = true,
     });
     XVG_ASSERT(img.id);
@@ -1748,7 +1748,7 @@ int _xvg_raster_glyph(
         return num_packed;
 
     const float x_offset = subpixel ? (float)subpixel / xvg->subpixel_steps : 0;
-    const bool is_lcd = xvg_text_lcd(xvg);
+    const bool is_lcd = xvg_is_text_lcd(xvg);
     const bool is_bgr = xvg->_text_raster_type == XVG_TEXT_RASTER_BGR;
 
     {
@@ -2695,7 +2695,7 @@ void xvg_draw_text(
 void xvg_init(XVG* xcl, XVGTextRasterType _text_raster_type)
 {
     // Dual-source blending is optional on WebGPU (WGPUFeatureName_DualSourceBlending); without it, greyscale. The LCD
-    // pipeline is only made when supported, so xvg_text_lcd_supported() reads it from pip_text_lcd
+    // pipeline is only made when supported, so xvg_is_text_lcd_supported() reads it from pip_text_lcd
     const sg_features features = sg_query_features();
     xcl->_text_raster_type               = features.dual_source_blending ? _text_raster_type : XVG_TEXT_RASTER_GREY;
 
@@ -2811,7 +2811,7 @@ void xvg_init(XVG* xcl, XVGTextRasterType _text_raster_type)
 void xvg_set_text_raster_type(XVG* xvg, XVGTextRasterType _text_raster_type)
 {
     const int prev_channels = xvg_atlas_channels(xvg);
-    xvg->_text_raster_type            = xvg_text_lcd_supported(xvg) ? _text_raster_type : XVG_TEXT_RASTER_GREY;
+    xvg->_text_raster_type            = xvg_is_text_lcd_supported(xvg) ? _text_raster_type : XVG_TEXT_RASTER_GREY;
 
     const int channels = xvg_atlas_channels(xvg);
     if (channels != prev_channels)
@@ -3139,7 +3139,7 @@ void xvg_command_list_end_frame(XVGCommandList* xcl)
             XVG_ASSERT(num_text >= 0);
             if (num_text)
             {
-                sg_apply_pipeline(xvg_text_lcd(xvg) ? xvg->pip_text_lcd : xvg->pip_text_grey);
+                sg_apply_pipeline(xvg_is_text_lcd(xvg) ? xvg->pip_text_lcd : xvg->pip_text_grey);
                 // clang-format off
                 sg_apply_bindings(&(sg_bindings){
                     .views[VIEW_vs_xvg_text_buffer] = xcl->text_sbv,
