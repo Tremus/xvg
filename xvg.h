@@ -132,20 +132,17 @@ typedef enum XVGDecoration
 
 typedef struct XVGFontSlot
 {
-    void*               kbts_font_ptr;
-    struct FT_FaceRec_* ft_face;
+    void* kbts_font_ptr;
 
     void*  data;
     size_t data_size;
 
-    int space_advance; // FreeType: font units at the current weight
     int owned;
 
-    // Design 'wght' of 'xfont_inst' and the FreeType face. 0 when the font has no wght axis, or xfont rejected it
+    // Design 'wght' of 'xfont_inst'. 0 when the font has no wght axis
     int weight;
 
-    // units_per_em == 0 when xfont rejected the font (eg. CFF, .ttc). Such a font is drawn through FreeType whatever
-    // XVG::font_backend says, at its default weight
+    // A slot is in use when 'data' is set. Fonts xfont rejects (eg. CFF, .ttc) aren't added
     XFont         xfont;
     XFontInstance xfont_inst;
 
@@ -154,12 +151,6 @@ typedef struct XVGFontSlot
     XFontHints xfont_hints;
     int        xfont_hints_weight;
 } XVGFontSlot;
-
-typedef enum XVGFontBackend
-{
-    XVG_FONT_BACKEND_FREETYPE = 0,
-    XVG_FONT_BACKEND_XFONT    = 1,
-} XVGFontBackend;
 
 // How text is antialiased, for the screen's subpixel layout (XVG::text_aa)
 typedef enum XVGTextAA
@@ -287,8 +278,7 @@ typedef struct XVG
 
     float backingScaleFactor;
 
-    struct FT_LibraryRec_* ft_lib;
-    XVGAtlasRect*          atlas_rects;
+    XVGAtlasRect* atlas_rects;
 
     struct
     {
@@ -310,16 +300,10 @@ typedef struct XVG
     // In theory we could support 16 (a typical hardware limit), but I've arbitrarily chosen 8
     XVGAtlas atlases[8];
 
-    // true: vertical hinting, by FreeType's auto-hinter (autofit module) or xfont_hint, plus horizontal with
-    // ft_hinting_x (FreeType only). false: unhinted outlines. Defaults to XVG_FT_HINTING (off: with subpixel
-    // positioning, unhinted looked better). Cached glyphs keep the old setting, so call xvg_clear_atlases() after
-    // changing it
-    bool ft_hinting;
-    // true: FreeType's auto-hinter also fits horizontally (FT_LOAD_TARGET_NORMAL): vertical stem edges snap to whole
-    // pixels, so glyph widths and the advances layout uses change by up to about a pixel at each size, and row
-    // breaks and ellipsis cuts move with them. Only with ft_hinting on; xfont ignores it. Defaults to false. Cached
-    // glyphs keep the old setting, so call xvg_clear_atlases() after changing it
-    bool ft_hinting_x;
+    // true: vertical-only hinting (xfont_hint: blue zones snap to whole pixels). false: unhinted outlines. Defaults to
+    // XVG_V_HINTING (off: with subpixel positioning, unhinted looked better). Cached glyphs keep the old setting, so
+    // call xvg_clear_atlases() after changing it
+    bool v_hinting;
 
     // Text rendering settings, compared in textlab. The defaults are the combinations picked per platform (see
     // DEPRECATING_FREETYPE.md): xfont, unhinted, 1/4 px; Windows and Linux RGB with the light filter, gamma 1.7;
@@ -330,8 +314,7 @@ typedef struct XVG
     // and B with the same coverage, and BGR swaps R and B, so the text shader and atlas format don't change
     XVGTextAA text_aa;
     // 1: glyphs are placed on whole pixels. 3 or 4 (the default): each glyph is rasterised at the nearest 1/3 or 1/4
-    // px phase of its pen position, so spacing stays as designed, at up to 3 or 4 atlas entries per glyph. Ignored
-    // while FreeType hints in x (ft_hinting_x), which needs whole pixel origins
+    // px phase of its pen position, so spacing stays as designed, at up to 3 or 4 atlas entries per glyph
     int subpixel_steps;
     // The text shader's gammas for reshaping coverage (see xvg_shaders.glsl, xvg_text_gamma): one for light text on
     // dark, one for dark text on light, mixed by the text colour's luminance. Higher is bolder light text and lighter
@@ -348,9 +331,14 @@ typedef struct XVG
     // atlas clear is needed
     int text_zoom;
 
-    // Which library loads glyphs, lays out and rasterises. Defaults to XVG_FONT_BACKEND (xfont). Cached glyphs keep
-    // the old backend, so call xvg_clear_atlases() after changing it
-    XVGFontBackend font_backend;
+    // Test benches only (textlab draws FreeType's glyphs through XVG this way). While true, a glyph missing from the
+    // atlas isn't rasterised: its key goes into glyph_misses (once each, while there's room) and layout gets an
+    // undrawn rect with xfont's advance, as wide as that advance. The caller rasterises the misses itself, adds them
+    // with xvg_add_glyph() and sets num_glyph_misses to 0. Their advances move later pens, so a page can take a few
+    // frames to stop missing
+    bool               record_glyph_misses;
+    int                num_glyph_misses;
+    XVGAtlasRectHeader glyph_misses[1024];
 
     sg_sampler smp_linear;
     sg_sampler smp_nearest_neighbour;
@@ -665,6 +653,12 @@ void xvg_draw_text_layout(XVGCommandList*, const XVGTextLayout* layout, int x, i
 XVGAtlasRect xvg_get_icon_rect(XVG* xcl, unsigned icon_id, unsigned pixel_size, bool* needs_raster);
 // Pixels per logical unit that text layouts use: backingScaleFactor / XVG::text_zoom, at least 1
 int xvg_text_scale(const XVG* xvg);
+// Test benches only, see XVG::record_glyph_misses. Caches a glyph rasterised elsewhere under 'key' (as logged in
+// glyph_misses; atlas_idx is ignored), with its bitmap's size and bearings in pixels and its advance in 26.6 px. Write
+// its pixels through _xvg_get_atlas_write_ptr() (XVG_GLYPH_ATLAS_CHANNELS bytes per pixel, linear coverage) when the
+// returned rect's header.atlas_idx != 0. Glyphs without ink (w or h 0) are cached without pixels. All atlases full:
+// returns a zeroed rect
+XVGAtlasRect xvg_add_glyph(XVG* xvg, XVGAtlasRectHeader key, int w, int h, int bearing_x, int bearing_y, int advance_x);
 bool         _xvg_push_glyph(XVGCommandList* xcl, int pen_x, int pen_y, const XVGAtlasRect* rect, uint32_t colour);
 void _xvg_get_atlas_write_ptr(XVG* xvg, const XVGAtlasRect* in_rect, unsigned char** out_pixels, unsigned* out_stride);
 
@@ -697,13 +691,6 @@ static unsigned xvg_colour_set_alpha_f32(unsigned col, float alpha)
 #include <xhl/files.h>
 #include <xhl/maths.h>
 #include <xhl/vector.h>
-
-#include <ft2build.h>
-#include FT_FREETYPE_H
-#include FT_ADVANCES_H
-#include FT_MULTIPLE_MASTERS_H
-#include FT_OUTLINE_H
-#include FT_LCD_FILTER_H
 
 #if !defined(XVG_MALLOC) || !defined(XVG_REALLOC) || !defined(XVG_FREE)
 #include <stdlib.h>
@@ -1528,12 +1515,6 @@ XVGFontSlot* _xvg_get_current_font_slot(XVG* xcl) { return &xcl->fonts[xcl->curr
 
 int _xvg_get_current_font_weight(XVG* xcl) { return _xvg_get_current_font_slot(xcl)->weight; }
 
-// Whether this slot's glyphs go through xfont: the backend asks for it and xfont accepted the font
-bool _xvg_slot_uses_xfont(const XVG* xvg, const XVGFontSlot* sl)
-{
-    return xvg->font_backend == XVG_FONT_BACKEND_XFONT && sl->xfont.units_per_em != 0;
-}
-
 // Index of xfont's wght axis, -1 when there isn't one. xfont's axes are fvar's, in fvar's order, as FreeType's are
 int _xvg_wght_axis(const XFont* font)
 {
@@ -1543,8 +1524,7 @@ int _xvg_wght_axis(const XFont* font)
     return -1;
 }
 
-// Moves both backends to 'weight' (design units), so either can draw the slot after a backend switch.
-// Returns false when the font has no wght axis xfont knows about
+// Moves the slot to 'weight' (design units). Returns false when the font has no wght axis xfont knows about
 bool _xvg_set_slot_weight(XVGFontSlot* sl, int weight)
 {
     const int wght_axis = _xvg_wght_axis(&sl->xfont);
@@ -1553,29 +1533,9 @@ bool _xvg_set_slot_weight(XVGFontSlot* sl, int weight)
 
     sl->weight = weight;
 
-    // FreeType: every axis at its default except wght
-    {
-        FT_Fixed coords[XFONT_MAX_AXES];
-        for (int i = 0; i < sl->xfont.num_axes; i++)
-            coords[i] = (FT_Fixed)(sl->xfont.axes[i].def * 65536.0f);
-        coords[wght_axis] = (FT_Fixed)weight << 16;
-
-        int err = FT_Set_Var_Design_Coordinates(sl->ft_face, sl->xfont.num_axes, coords);
-        XVG_ASSERT(err == 0);
-
-        FT_UInt  space_glyph_idx = FT_Get_Char_Index(sl->ft_face, ' ');
-        FT_Fixed advance         = 0;
-        err                      = FT_Get_Advance(sl->ft_face, space_glyph_idx, FT_LOAD_NO_SCALE, &advance);
-        XVG_ASSERT(err == 0);
-        sl->space_advance = advance;
-    }
-
-    // xfont
-    {
-        XFontAxisValue value  = {XFONT_TAG('w', 'g', 'h', 't'), (float)weight};
-        XFontStatus    status = xfont_instance_init(&sl->xfont, &sl->xfont_inst, &value, 1);
-        XVG_ASSERT(status >= 0);
-    }
+    XFontAxisValue value  = {XFONT_TAG('w', 'g', 'h', 't'), (float)weight};
+    XFontStatus    status = xfont_instance_init(&sl->xfont, &sl->xfont_inst, &value, 1);
+    XVG_ASSERT(status >= 0);
     return true;
 }
 
@@ -1584,42 +1544,26 @@ XVGFont _xvg_add_font_from_memory_impl(XVG* xcl, const void* data, size_t datale
     for (int i = 0; i < XVG_ARRLEN(xcl->fonts); i++)
     {
         XVGFontSlot* sl = xcl->fonts + i;
-        if (sl->ft_face == NULL)
+        if (sl->data == NULL)
         {
             // TODO: pass data to kbts
-            int err = FT_New_Memory_Face(xcl->ft_lib, data, datalen, 0, &sl->ft_face);
-            XVG_ASSERT(err == 0);
-            if (err != 0)
-                break;
-
-            sl->data      = (void*)data;
-            sl->data_size = datalen;
-            sl->owned     = owned;
-            sl->weight    = 0;
-
-            sl->xfont_hints_weight = -1;
-
-            // A font xfont rejects still works through FreeType, at its default weight
             XFontStatus status = xfont_init(&sl->xfont, data, datalen, XFONT_SCRIPT_LATIN);
             if (status < 0)
             {
-                fprintf(
-                    stderr,
-                    "[xvg] xfont rejected font slot %d: %s. Using FreeType\n",
-                    i,
-                    xfont_status_string(status));
+                fprintf(stderr, "[xvg] xfont rejected font slot %d: %s\n", i, xfont_status_string(status));
                 memset(&sl->xfont, 0, sizeof(sl->xfont));
+                if (owned)
+                    XFILES_FREE((void*)data);
+                break;
             }
             status = xfont_instance_init(&sl->xfont, &sl->xfont_inst, NULL, 0);
-            XVG_ASSERT(status >= 0 || sl->xfont.units_per_em == 0);
+            XVG_ASSERT(status >= 0);
 
-            {
-                FT_UInt  space_glyph_idx = FT_Get_Char_Index(sl->ft_face, ' ');
-                FT_Fixed advance         = 0;
-                err                      = FT_Get_Advance(sl->ft_face, space_glyph_idx, FT_LOAD_NO_SCALE, &advance);
-                XVG_ASSERT(err == 0);
-                sl->space_advance = advance;
-            }
+            sl->data               = (void*)data;
+            sl->data_size          = datalen;
+            sl->owned              = owned;
+            sl->weight             = 0;
+            sl->xfont_hints_weight = -1;
 
             const int wght_axis = _xvg_wght_axis(&sl->xfont);
             if (wght_axis >= 0)
@@ -1684,16 +1628,11 @@ bool xvg_set_font_ex(XVG* xvg, XVGFont font, int weight)
 enum
 {
 #if defined(XVG_TEXT_SINGLECHANNEL)
-    // LIGHT: the auto-hinter only fits vertically (baseline, x-height, horizontal stems), so advances and
-    // horizontal positions stay as designed. Plus a hinting flag, see XVG::ft_hinting and XVG::ft_hinting_x
-    XVG_FT_LOAD_TARGET       = FT_LOAD_TARGET_LIGHT,
     XVG_GLYPH_ATLAS_CHANNELS = 1,
     XVG_SG_PIXEL_FORMAT      = SG_PIXELFORMAT_R8,
 #endif
 #if defined(XVG_TEXT_MULTICHANNEL)
-    // LCD subpixel antialiasing for a horizontal RGB or BGR screen, or greyscale (XVG::text_aa). The auto-hinter treats
-    // LCD like LIGHT: vertical fitting only. Plus a hinting flag, see XVG::ft_hinting and XVG::ft_hinting_x
-    XVG_FT_LOAD_TARGET       = FT_LOAD_TARGET_LCD,
+    // LCD subpixel antialiasing for a horizontal RGB or BGR screen, or greyscale (XVG::text_aa)
     XVG_GLYPH_ATLAS_CHANNELS = 4,
     XVG_SG_PIXEL_FORMAT      = SG_PIXELFORMAT_RGBA8,
 #endif
@@ -1831,7 +1770,7 @@ int _xvg_raster_glyph(
     XVGAtlas*    atlas = _xvg_get_current_font_atlas(xvg);
     XVGFontSlot* sl    = _xvg_get_current_font_slot(xvg);
 
-    if (!sl->ft_face || atlas->full)
+    if (sl->xfont.units_per_em == 0 || atlas->full)
         return num_packed;
 
     const float x_offset = subpixel ? (float)subpixel / xvg->subpixel_steps : 0;
@@ -1842,7 +1781,6 @@ int _xvg_raster_glyph(
     const bool bgr = xvg->text_aa == XVG_TEXT_AA_BGR;
 #endif
 
-    if (_xvg_slot_uses_xfont(xvg, sl))
     {
         // Outline and raster working memory are scratch, released before returning. A 127 px LCD glyph needs ~4 MB
         void* const frame_top = linked_arena_get_top(xvg->frame_arena);
@@ -1854,7 +1792,7 @@ int _xvg_raster_glyph(
         void*        outline_mem     = linked_arena_alloc(xvg->frame_arena, outline_mem_len);
         XFontStatus  status          = XFONT_OK;
 
-        if (xvg->ft_hinting && sl->xfont_hints_weight != sl->weight)
+        if (xvg->v_hinting && sl->xfont_hints_weight != sl->weight)
         {
             status = xfont_hints_init(&sl->xfont, &sl->xfont_inst, outline_mem, outline_mem_len, &sl->xfont_hints);
             XVG_ASSERT(status >= 0);
@@ -1866,7 +1804,7 @@ int _xvg_raster_glyph(
             xfont_outline(&sl->xfont, &sl->xfont_inst, (uint16_t)glyph_index, outline_mem, outline_mem_len, &outline);
         XVG_ASSERT(status >= 0);
 
-        if (xvg->ft_hinting && status >= 0 && outline.num_points > 0)
+        if (xvg->v_hinting && status >= 0 && outline.num_points > 0)
         {
             XFontPoint* hinted = linked_arena_alloc(xvg->frame_arena, sizeof(XFontPoint) * outline.num_points);
             xfont_hint(&sl->xfont_hints, scale, &outline, hinted, &outline);
@@ -1957,113 +1895,7 @@ int _xvg_raster_glyph(
         }
 
         linked_arena_release(xvg->frame_arena, frame_top);
-        return num_packed;
     }
-
-    // Loaded, moved right by the subpixel phase, then rendered. The load target picks the hinting: the auto-hinter
-    // only fits horizontally for NORMAL, never LIGHT or LCD, so LCD with x hinting is a NORMAL load rendered as LCD
-    const bool hint_x      = xvg->ft_hinting && xvg->ft_hinting_x;
-    const int  load_target = hint_x ? FT_LOAD_TARGET_NORMAL : XVG_FT_LOAD_TARGET;
-    const int  load_flags  = load_target | (xvg->ft_hinting ? FT_LOAD_FORCE_AUTOHINT : FT_LOAD_NO_HINTING);
-    int        err         = FT_Load_Glyph(sl->ft_face, glyph_index, load_flags);
-    XVG_ASSERT(!err);
-    const FT_GlyphSlot glyph = sl->ft_face->glyph;
-    if (subpixel && glyph->format == FT_GLYPH_FORMAT_OUTLINE)
-        FT_Outline_Translate(&glyph->outline, (FT_Pos)(x_offset * 64 + 0.5f), 0);
-    if (lcd)
-    {
-        // Sets the library's weights, read by every LCD render after it. Cheap: copies 5 bytes. FreeType's own default
-        // is the 5-tap filter, which shows as an extra coloured column with gamma-correct blending
-        err = FT_Library_SetLcdFilter(xvg->ft_lib, FT_LCD_FILTER_LIGHT);
-        XVG_ASSERT(!err);
-    }
-    err = FT_Render_Glyph(glyph, lcd ? FT_RENDER_MODE_LCD : FT_RENDER_MODE_NORMAL);
-    XVG_ASSERT(!err);
-
-    const FT_Bitmap* bmp          = &glyph->bitmap;
-    const int        bmp_channels = lcd ? 3 : 1;
-    XVG_ASSERT(bmp->pixel_mode == (lcd ? FT_PIXEL_MODE_LCD : FT_PIXEL_MODE_GRAY));
-    XVG_ASSERT((bmp->width % bmp_channels) == 0); // note: FT width is measured in bytes (subpixels)
-    // Note all glyphs have height/rows... (spaces?)
-    if (bmp->width && bmp->rows)
-    {
-        int        width_pixels = bmp->width / bmp_channels;
-        stbrp_rect rect         = {.w = _xvg_atlas_cells(width_pixels), .h = _xvg_atlas_cells(bmp->rows)};
-        num_packed              = _xvg_try_pack(xvg, &rect);
-
-        if (num_packed)
-        {
-            // Only hinted metrics are grid fitted. Unhinted, the height is fractional and the bitmap covers every
-            // row the ink touches, so it can be a row taller than the truncated height
-            int  expected_height = glyph->metrics.height >> 6;
-            bool height_matches  = expected_height == bmp->rows;
-            XVG_ASSERT(height_matches || !xvg->ft_hinting);
-            XVG_ASSERT(glyph->bitmap_left >= -128 && glyph->bitmap_left < 127);
-            // XVG_ASSERT(glyph->bitmap_top >= -128 && glyph->bitmap_top < 127);
-            XVGAtlasRect arect       = {0};
-            arect.header.codepoint   = codepoint;
-            arect.header.font_size   = font_size;
-            arect.header.font_weight = font_weight;
-            arect.header.subpixel    = subpixel;
-            arect.header.font_idx    = (uint8_t)xvg->current_font_idx;
-            arect.header.atlas_idx   = (uint8_t)xvg->current_atlas.idx + 1;
-            arect.bearing_x          = glyph->bitmap_left;
-            arect.bearing_y          = glyph->bitmap_top;
-            arect.x                  = rect.x;
-            arect.y                  = rect.y;
-            arect.w                  = width_pixels;
-            arect.h                  = bmp->rows;
-            XVG_ASSERT(glyph->advance.x < (1 << 15));
-            XVG_ASSERT(glyph->advance.y < (1 << 15));
-            arect.advance_x = glyph->advance.x + (glyph->lsb_delta - glyph->rsb_delta);
-            arect.advance_y = glyph->advance.y;
-            XVG_ASSERT(arect.x * XVG_ATLAS_CELL + arect.w < XVG_ATLAS_WIDTH);
-            XVG_ASSERT(arect.y * XVG_ATLAS_CELL + arect.h < XVG_ATLAS_HEIGHT);
-
-            XVG_ASSERT(bmp->pitch >= 0);
-
-            xarr_push(xvg->atlas_rects, arect);
-
-            atlas = _xvg_get_current_font_atlas(xvg);
-
-            for (int y = 0; y < bmp->rows; y++)
-            {
-                unsigned char* dst    = NULL;
-                unsigned       stride = 0;
-                _xvg_get_atlas_write_ptr(xvg, &arect, &dst, &stride);
-
-                dst += stride * y;
-#if defined(XVG_TEXT_SINGLECHANNEL)
-                unsigned char* src = bmp->buffer + y * bmp->pitch;
-
-                unsigned char (*src_view)[512]  = (void*)src;
-                src_view                       += 0;
-                unsigned char (*dst_view)[512]  = (void*)dst;
-                dst_view                       += 0;
-
-                memcpy(dst, src, width_pixels);
-
-                dst_view += 0;
-#endif
-#if defined(XVG_TEXT_MULTICHANNEL)
-                unsigned char* src = bmp->buffer + y * bmp->pitch;
-
-                // FreeType's LCD bitmaps are RGB: BGR swaps R and B. Greyscale fills R, G and B with the same coverage
-                const int r_off = bgr ? 2 : 0, g_off = lcd ? 1 : 0, b_off = !lcd ? 0 : bgr ? 0 : 2;
-                for (int x = 0; x < width_pixels; x++, dst += XVG_GLYPH_ATLAS_CHANNELS, src += bmp_channels)
-                {
-                    dst[0] = src[r_off];
-                    dst[1] = src[g_off];
-                    dst[2] = src[b_off];
-                    dst[3] = 0;
-                }
-#endif
-            }
-
-            _xvg_atlas_mark_dirty(atlas, &arect);
-        }
-    }
-
     return num_packed;
 }
 
@@ -2140,6 +1972,33 @@ XVGAtlasRect _xvg_get_atlas_rect(
         }
     }
 
+    // Test benches: log the key and lay out with xfont's advance, without pixels (XVG::record_glyph_misses)
+    if (xcl->record_glyph_misses)
+    {
+        bool logged = false;
+        for (int j = 0; j < xcl->num_glyph_misses && !logged; j++)
+            logged = xcl->glyph_misses[j].data == header_a.data;
+        if (!logged && xcl->num_glyph_misses < XVG_ARRLEN(xcl->glyph_misses))
+            xcl->glyph_misses[xcl->num_glyph_misses++] = header_a;
+
+        XVGAtlasRect       miss    = {0};
+        const XVGFontSlot* sl      = _xvg_get_current_font_slot(xcl);
+        float              advance = 0;
+        uint16_t           glyph16 = (uint16_t)glyph_index;
+        if (sl->xfont.units_per_em != 0)
+        {
+            XFontResult res = xfont_advances(&sl->xfont, &sl->xfont_inst, &glyph16, 1, &advance, 1);
+            XVG_ASSERT(res.status >= 0);
+        }
+        const int upem = sl->xfont.units_per_em ? sl->xfont.units_per_em : 1;
+        miss.advance_x = (int16_t)floorf(advance * font_size / upem * 64 + 0.5f);
+        // As wide as its advance, like spaces in layout, so row bounds and word wrapping stay consistent while the
+        // ink is missing. Not drawn: atlas_idx is 0
+        const int w_px = miss.advance_x > 0 ? miss.advance_x >> 6 : 0;
+        miss.w         = (uint8_t)(w_px > 255 ? 255 : w_px);
+        return miss;
+    }
+
     int did_raster = _xvg_raster_glyph(xcl, codepoint, glyph_index, font_size, font_weight, subpixel);
     if (did_raster)
     {
@@ -2188,6 +2047,37 @@ int xvg_text_scale(const XVG* xvg)
     const int zoom  = xvg->text_zoom < 1 ? 1 : xvg->text_zoom;
     const int scale = (int)xvg->backingScaleFactor / zoom;
     return scale < 1 ? 1 : scale;
+}
+
+XVGAtlasRect xvg_add_glyph(XVG* xvg, XVGAtlasRectHeader key, int w, int h, int bearing_x, int bearing_y, int advance_x)
+{
+    XVGAtlasRect arect     = {0};
+    arect.header           = key;
+    arect.header.atlas_idx = 0;
+    arect.bearing_x        = (int8_t)bearing_x;
+    arect.bearing_y        = (int8_t)bearing_y;
+    arect.advance_x        = (int16_t)advance_x;
+    XVG_ASSERT(w >= 0 && w <= 255 && h >= 0 && h <= 255);
+    XVG_ASSERT(advance_x < (1 << 15));
+
+    if (w > 0 && h > 0)
+    {
+        stbrp_rect rect       = {.w = _xvg_atlas_cells(w), .h = _xvg_atlas_cells(h)};
+        int        num_packed = _xvg_try_pack(xvg, &rect);
+        if (!num_packed)
+            return (XVGAtlasRect){0};
+
+        arect.header.atlas_idx = (uint8_t)xvg->current_atlas.idx + 1;
+        arect.x                = rect.x;
+        arect.y                = rect.y;
+        arect.w                = (uint8_t)w;
+        arect.h                = (uint8_t)h;
+        XVG_ASSERT(arect.x * XVG_ATLAS_CELL + arect.w < XVG_ATLAS_WIDTH);
+        XVG_ASSERT(arect.y * XVG_ATLAS_CELL + arect.h < XVG_ATLAS_HEIGHT);
+        _xvg_atlas_mark_dirty(_xvg_get_current_font_atlas(xvg), &arect);
+    }
+    xarr_push(xvg->atlas_rects, arect);
+    return arect;
 }
 
 XVGAtlasRect xvg_get_icon_rect(XVG* xcl, uint32_t icon_id, unsigned pixel_size, bool* needs_raster)
@@ -2261,8 +2151,8 @@ const XVGTextLayout* xvg_create_text_layout(
 {
     static const XVGTextLayout stub = {0};
     XVGFontSlot*               sl   = _xvg_get_current_font_slot(xcl->xvg);
-    XVG_ASSERT(sl->ft_face);
-    if (!sl->ft_face)
+    XVG_ASSERT(sl->xfont.units_per_em != 0);
+    if (sl->xfont.units_per_em == 0)
         return &stub;
 
     XVG_ASSERT(font_size > 0);
@@ -2282,13 +2172,11 @@ const XVGTextLayout* xvg_create_text_layout(
     const size_t   text_len           = text_end - text_start;
     const int      backingScaleFactor = xvg_text_scale(xcl->xvg);
     const unsigned font_weight        = sl->weight;
-    const bool     use_xfont          = _xvg_slot_uses_xfont(xcl->xvg, sl);
 
     // Subpixel positioning (XVG::subpixel_steps): each glyph's pen rounds to the nearest 1/steps px, and the glyph is
-    // rasterised at that phase. FreeType's x hinting needs whole pixel origins, so it turns this off
-    const bool ft_hint_x = !use_xfont && xcl->xvg->ft_hinting && xcl->xvg->ft_hinting_x;
-    int        steps     = ft_hint_x ? 1 : xcl->xvg->subpixel_steps;
-    steps                = steps < 1 ? 1 : steps > 4 ? 4 : steps;
+    // rasterised at that phase
+    int steps = xcl->xvg->subpixel_steps;
+    steps     = steps < 1 ? 1 : steps > 4 ? 4 : steps;
 
     font_size   *= backingScaleFactor;
     start_x     *= backingScaleFactor;
@@ -2307,11 +2195,8 @@ const XVGTextLayout* xvg_create_text_layout(
     xvg_layout_set_rows(layout, rows);
     xvg_layout_set_glyphs(layout, glyphs);
 
-    FT_FaceRec* face = sl->ft_face;
-
     // 26.6 pixels
     int64_t ascender_26_6, descender_26_6, height_26_6, space_advance;
-    if (use_xfont)
     {
         // Rounded as FreeType rounds face->size->metrics: ascender up, descender down, height to nearest
         int asc = 0, desc = 0, gap = 0;
@@ -2329,16 +2214,6 @@ const XVGTextLayout* xvg_create_text_layout(
         res = xfont_advances(&sl->xfont, &sl->xfont_inst, &space_glyph, 1, &advance, 1);
         XVG_ASSERT(res.status >= 0);
         space_advance = (int64_t)floor(advance * scale * 64 + 0.5);
-    }
-    else
-    {
-        FT_Set_Pixel_Sizes(face, 0, font_size);
-        const FT_Size_Metrics* m = &face->size->metrics;
-
-        ascender_26_6  = m->ascender;
-        descender_26_6 = m->descender;
-        height_26_6    = m->height;
-        space_advance  = FT_MulFix(sl->space_advance, m->x_scale);
     }
 
     int64_t line_height = (double)height_26_6 * line_height_scale;
@@ -2413,7 +2288,6 @@ const XVGTextLayout* xvg_create_text_layout(
         {
             // char     c         = cp;
             unsigned glyph_idx = 0;
-            if (use_xfont)
             {
                 // One at a time until there's shaping to batch for
                 uint32_t    cp32    = (uint32_t)cp.i32;
@@ -2422,23 +2296,11 @@ const XVGTextLayout* xvg_create_text_layout(
                 XVG_ASSERT(res.status >= 0);
                 glyph_idx = glyph16;
             }
-            else
-            {
-                glyph_idx = FT_Get_Char_Index(face, cp.i32);
-            }
             // XVG_ASSERT(glyph_idx != 0);
 
-            // Kerning moves this glyph and everything after it, so it goes into the cursor.
-            // Done before the space bookkeeping below so word wrapping sees the same cursor positions, and before the
-            // glyph is fetched, as its subpixel phase depends on the kerned position.
-            // xfont has no kerning yet (DEPRECATING_FREETYPE.md task 6)
-            if (!use_xfont)
-            {
-                FT_Vector kerning  = {0};
-                int       kern_err = FT_Get_Kerning(face, prev_glyph_idx, glyph_idx, FT_KERNING_DEFAULT, &kerning);
-                if (kern_err == 0)
-                    CursorX += kerning.x;
-            }
+            // Kerning (between prev_glyph_idx and glyph_idx) would go here, into the cursor: before the space
+            // bookkeeping below so word wrapping sees it, and before the glyph is fetched, as its subpixel phase depends
+            // on the kerned position. xfont kerning isn't wired in yet (DEPRECATING_FREETYPE.md)
 
             // Whole pixels truncate, as they always have. Phases round to the nearest step, which can carry into the
             // next pixel
@@ -2487,17 +2349,12 @@ const XVGTextLayout* xvg_create_text_layout(
             if (should_break_word && should_clip_ellipsis)
             {
                 unsigned dot_glyph_idx = 0;
-                if (use_xfont)
                 {
                     uint32_t    dot_cp    = '.';
                     uint16_t    dot_glyph = 0;
                     XFontResult res       = xfont_cmap(&sl->xfont, &dot_cp, 1, &dot_glyph, 1);
                     XVG_ASSERT(res.status >= 0);
                     dot_glyph_idx = dot_glyph;
-                }
-                else
-                {
-                    dot_glyph_idx = FT_Get_Char_Index(face, '.');
                 }
                 XVGAtlasRect  dot_rect = _xvg_get_atlas_rect(xcl->xvg, '.', dot_glyph_idx, font_size, font_weight, 0);
                 const int64_t ellipsis_width_px = (dot_rect.advance_x * 3) >> 6;
@@ -2894,12 +2751,14 @@ void xvg_init(XVG* xcl)
 
     xcl->backingScaleFactor = 1;
 
-    // Default: off
-#ifndef XVG_FT_HINTING
-#define XVG_FT_HINTING 0
+    // Vertical hinting. Default: off
+    // Been testing it and it. Doesn't look great.
+    // FreeType has a sophistaced one, but arguably warps the text in ways the original font author may not agree with
+    // and ruins the style.
+#ifndef XVG_V_HINTING
+#define XVG_V_HINTING 0
 #endif
-    xcl->ft_hinting     = XVG_FT_HINTING;
-    xcl->ft_hinting_x   = false;
+    xcl->v_hinting     = XVG_V_HINTING;
     xcl->text_aa        = XVG_TEXT_AA_RGB;
     xcl->subpixel_steps = 4;
 #ifdef __APPLE__
@@ -2910,11 +2769,6 @@ void xvg_init(XVG* xcl)
     xcl->text_gamma_dark  = 1.7f;
 #endif
     xcl->text_zoom      = 1;
-
-#ifndef XVG_FONT_BACKEND
-#define XVG_FONT_BACKEND XVG_FONT_BACKEND_XFONT
-#endif
-    xcl->font_backend = XVG_FONT_BACKEND;
 
     static const sg_color_target_state BLEND_DEFAULT = {
         .write_mask = SG_COLORMASK_RGBA,
@@ -2935,9 +2789,6 @@ void xvg_init(XVG* xcl)
         }};
 
     // Text
-    int ft_err = FT_Init_FreeType(&xcl->ft_lib);
-    XVG_ASSERT(ft_err == 0);
-
     xarr_setcap(xcl->atlas_rects, 256);
     xarr_setlen(xcl->atlas_rects, 0);
     xcl->atlases[0] = _xvg_create_new_atlas();
@@ -3012,8 +2863,6 @@ void xvg_deinit(XVG* xcl)
             XFILES_FREE(sl->data);
         }
         // TODO: free kbts here?
-        if (sl->ft_face)
-            FT_Done_Face(sl->ft_face);
     }
     for (int i = 0; i < XVG_ARRLEN(xcl->atlases); i++)
     {
@@ -3023,7 +2872,6 @@ void xvg_deinit(XVG* xcl)
             XVG_FREE(atlas->img_data);
         }
     }
-    FT_Done_FreeType(xcl->ft_lib);
 
     linked_arena_destroy(xcl->frame_arena);
     linked_arena_destroy(xcl->arena);
