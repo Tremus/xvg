@@ -737,6 +737,7 @@ void main() {
     bool is_bottom = gl_VertexIndex >= 2;
 
     vec4 atlas_coords = unpackUnorm4x8(obj.atlas_coords) * 255;
+    atlas_coords.xy  *= 2; // XVG_ATLAS_CELL: x and y are in 2x2 px cells, w and h in pixels
     texcoord = vec2(
         is_right  ? (atlas_coords.x + atlas_coords.z) : atlas_coords.x,
         is_bottom ? (atlas_coords.y + atlas_coords.w) : atlas_coords.y

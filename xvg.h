@@ -202,7 +202,9 @@ typedef struct XVGAtlas
     unsigned char* img_data;
     sg_view        img_view;
     sg_buffer      staging; // img_data goes through this into the image, see xvg_end_frame()
-    bool           dirty;
+    // Rows written since the last upload, [dirty_y0, dirty_y1). Empty when dirty_y1 <= dirty_y0
+    int            dirty_y0;
+    int            dirty_y1;
     bool           full;
 } XVGAtlas;
 
@@ -1696,12 +1698,37 @@ enum
     XVG_SG_PIXEL_FORMAT      = SG_PIXELFORMAT_RGBA8,
 #endif
 
-    XVG_ATLAS_WIDTH      = 256,
+    // Atlases are packed in 2x2 px cells so a rect's x and y fit in 8 bits (XVGAtlasRect, the text shader's
+    // atlas_coords) while the atlas is 512 px. w and h stay in pixels. A rect spans ceil((w + 1) / 2) cells, leaving at
+    // least 1 px of padding right and below. The vertex shader multiplies x and y by XVG_ATLAS_CELL
+    XVG_ATLAS_CELL       = 2,
+    XVG_ATLAS_CELLS      = 256,
+    XVG_ATLAS_WIDTH      = XVG_ATLAS_CELLS * XVG_ATLAS_CELL,
     XVG_ATLAS_HEIGHT     = XVG_ATLAS_WIDTH,
     XVG_ATLAS_ROW_STRIDE = XVG_ATLAS_WIDTH * XVG_GLYPH_ATLAS_CHANNELS,
-
-    RECTPACK_PADDING = 1,
+    // Largest font size in pixels: XVGAtlasRect's w and h are 8 bit
+    XVG_MAX_FONT_SIZE = 127,
 };
+
+// Cells covering w pixels plus 1 px padding
+int _xvg_atlas_cells(int px) { return (px + 1 + XVG_ATLAS_CELL - 1) / XVG_ATLAS_CELL; }
+
+// Grows the atlas's dirty row range to include the rect's rows
+void _xvg_atlas_mark_dirty(XVGAtlas* atlas, const XVGAtlasRect* rect)
+{
+    const int y0 = rect->y * XVG_ATLAS_CELL;
+    const int y1 = y0 + rect->h;
+    if (atlas->dirty_y1 <= atlas->dirty_y0)
+    {
+        atlas->dirty_y0 = y0;
+        atlas->dirty_y1 = y1;
+    }
+    else
+    {
+        atlas->dirty_y0 = y0 < atlas->dirty_y0 ? y0 : atlas->dirty_y0;
+        atlas->dirty_y1 = y1 > atlas->dirty_y1 ? y1 : atlas->dirty_y1;
+    }
+}
 
 XVGAtlas _xvg_create_new_atlas()
 {
@@ -1762,8 +1789,8 @@ int _xvg_try_pack(XVG* xcl, stbrp_rect* rect)
             memset(&xcl->current_atlas.rectpack_ctx, 0, sizeof(xcl->current_atlas.rectpack_ctx));
             stbrp_init_target(
                 &xcl->current_atlas.rectpack_ctx,
-                XVG_ATLAS_WIDTH - RECTPACK_PADDING,
-                XVG_ATLAS_HEIGHT - RECTPACK_PADDING,
+                XVG_ATLAS_CELLS,
+                XVG_ATLAS_CELLS,
                 xcl->current_atlas.nodes,
                 xarr_len(xcl->current_atlas.nodes));
 
@@ -1781,7 +1808,8 @@ void _xvg_get_atlas_write_ptr(XVG* xvg, const XVGAtlasRect* in_rect, unsigned ch
     idx          = xm_clampf(idx, 1, XVG_ARRLEN(xvg->atlases) + 1);
 
     XVGAtlas*      atlas  = xvg->atlases + idx - 1;
-    unsigned char* dst    = atlas->img_data + in_rect->y * XVG_ATLAS_ROW_STRIDE + in_rect->x * XVG_GLYPH_ATLAS_CHANNELS;
+    unsigned char* dst    = atlas->img_data + in_rect->y * XVG_ATLAS_CELL * XVG_ATLAS_ROW_STRIDE +
+                            in_rect->x * XVG_ATLAS_CELL * XVG_GLYPH_ATLAS_CHANNELS;
     unsigned       stride = XVG_ATLAS_ROW_STRIDE;
     if (out_pixels != NULL)
         *out_pixels = dst;
@@ -1854,7 +1882,7 @@ int _xvg_raster_glyph(
         // Like FreeType's path: glyphs with no pixels (spaces) aren't cached
         if (status >= 0 && box.width > 0 && box.height > 0)
         {
-            stbrp_rect rect = {.w = box.width + RECTPACK_PADDING, .h = box.height + RECTPACK_PADDING};
+            stbrp_rect rect = {.w = _xvg_atlas_cells(box.width), .h = _xvg_atlas_cells(box.height)};
             num_packed      = _xvg_try_pack(xvg, &rect);
             if (num_packed)
             {
@@ -1872,13 +1900,13 @@ int _xvg_raster_glyph(
                 arect.header.atlas_idx   = (uint8_t)xvg->current_atlas.idx + 1;
                 arect.bearing_x          = box.left;
                 arect.bearing_y          = box.top;
-                arect.x                  = rect.x + RECTPACK_PADDING;
-                arect.y                  = rect.y + RECTPACK_PADDING;
+                arect.x                  = rect.x;
+                arect.y                  = rect.y;
                 arect.w                  = box.width;
                 arect.h                  = box.height;
                 arect.advance_x          = (int16_t)floorf(advance_26_6 + 0.5f);
-                XVG_ASSERT(arect.x + arect.w < XVG_ATLAS_WIDTH);
-                XVG_ASSERT(arect.y + arect.h < XVG_ATLAS_HEIGHT);
+                XVG_ASSERT(arect.x * XVG_ATLAS_CELL + arect.w < XVG_ATLAS_WIDTH);
+                XVG_ASSERT(arect.y * XVG_ATLAS_CELL + arect.h < XVG_ATLAS_HEIGHT);
 
                 xarr_push(xvg->atlas_rects, arect);
                 atlas = _xvg_get_current_font_atlas(xvg);
@@ -1924,7 +1952,7 @@ int _xvg_raster_glyph(
                 }
                 XVG_ASSERT(status >= 0);
 
-                atlas->dirty = true;
+                _xvg_atlas_mark_dirty(atlas, &arect);
             }
         }
 
@@ -1960,7 +1988,7 @@ int _xvg_raster_glyph(
     if (bmp->width && bmp->rows)
     {
         int        width_pixels = bmp->width / bmp_channels;
-        stbrp_rect rect         = {.w = width_pixels + RECTPACK_PADDING, .h = bmp->rows + RECTPACK_PADDING};
+        stbrp_rect rect         = {.w = _xvg_atlas_cells(width_pixels), .h = _xvg_atlas_cells(bmp->rows)};
         num_packed              = _xvg_try_pack(xvg, &rect);
 
         if (num_packed)
@@ -1981,16 +2009,16 @@ int _xvg_raster_glyph(
             arect.header.atlas_idx   = (uint8_t)xvg->current_atlas.idx + 1;
             arect.bearing_x          = glyph->bitmap_left;
             arect.bearing_y          = glyph->bitmap_top;
-            arect.x                  = rect.x + RECTPACK_PADDING;
-            arect.y                  = rect.y + RECTPACK_PADDING;
+            arect.x                  = rect.x;
+            arect.y                  = rect.y;
             arect.w                  = width_pixels;
             arect.h                  = bmp->rows;
             XVG_ASSERT(glyph->advance.x < (1 << 15));
             XVG_ASSERT(glyph->advance.y < (1 << 15));
             arect.advance_x = glyph->advance.x + (glyph->lsb_delta - glyph->rsb_delta);
             arect.advance_y = glyph->advance.y;
-            XVG_ASSERT(arect.x + arect.w < XVG_ATLAS_WIDTH);
-            XVG_ASSERT(arect.y + arect.h < XVG_ATLAS_HEIGHT);
+            XVG_ASSERT(arect.x * XVG_ATLAS_CELL + arect.w < XVG_ATLAS_WIDTH);
+            XVG_ASSERT(arect.y * XVG_ATLAS_CELL + arect.h < XVG_ATLAS_HEIGHT);
 
             XVG_ASSERT(bmp->pitch >= 0);
 
@@ -2032,7 +2060,7 @@ int _xvg_raster_glyph(
 #endif
             }
 
-            atlas->dirty = true;
+            _xvg_atlas_mark_dirty(atlas, &arect);
         }
     }
 
@@ -2051,7 +2079,7 @@ XVGAtlasRect _xvg_reserve_icon_rect(XVG* xvg, unsigned icon_id, unsigned pixel_s
     if (atlas->full || pixel_size == 0 || pixel_size > 255)
         return stub;
 
-    stbrp_rect rect       = {.w = (int)pixel_size + RECTPACK_PADDING, .h = (int)pixel_size + RECTPACK_PADDING};
+    stbrp_rect rect       = {.w = _xvg_atlas_cells(pixel_size), .h = _xvg_atlas_cells(pixel_size)};
     int        num_packed = _xvg_try_pack(xvg, &rect);
 
     if (!num_packed)
@@ -2062,16 +2090,16 @@ XVGAtlasRect _xvg_reserve_icon_rect(XVG* xvg, unsigned icon_id, unsigned pixel_s
     arect.header.font_size = pixel_size;
     arect.header.font_idx  = XVG_ICON_FONT_IDX_TAG;
     arect.header.atlas_idx = (uint8_t)xvg->current_atlas.idx + 1;
-    arect.x                = rect.x + RECTPACK_PADDING;
-    arect.y                = rect.y + RECTPACK_PADDING;
+    arect.x                = rect.x;
+    arect.y                = rect.y;
     arect.w                = (uint8_t)pixel_size;
     arect.h                = (uint8_t)pixel_size;
-    XVG_ASSERT(arect.x + arect.w < XVG_ATLAS_WIDTH);
-    XVG_ASSERT(arect.y + arect.h < XVG_ATLAS_HEIGHT);
+    XVG_ASSERT(arect.x * XVG_ATLAS_CELL + arect.w < XVG_ATLAS_WIDTH);
+    XVG_ASSERT(arect.y * XVG_ATLAS_CELL + arect.h < XVG_ATLAS_HEIGHT);
 
     xarr_push(xvg->atlas_rects, arect);
 
-    atlas->dirty = true;
+    _xvg_atlas_mark_dirty(atlas, &arect);
 
     return arect;
 }
@@ -2106,8 +2134,8 @@ XVGAtlasRect _xvg_get_atlas_rect(
         if (header_a.data == header_b.data)
         {
             XVGAtlasRect* rect = xcl->atlas_rects + j;
-            XVG_ASSERT(rect->x + rect->w < XVG_ATLAS_WIDTH);
-            XVG_ASSERT(rect->y + rect->h < XVG_ATLAS_WIDTH);
+            XVG_ASSERT(rect->x * XVG_ATLAS_CELL + rect->w < XVG_ATLAS_WIDTH);
+            XVG_ASSERT(rect->y * XVG_ATLAS_CELL + rect->h < XVG_ATLAS_HEIGHT);
             return *rect;
         }
     }
@@ -2117,7 +2145,7 @@ XVGAtlasRect _xvg_get_atlas_rect(
     {
         XVG_ASSERT(num_rects + 1 == xarr_len(xcl->atlas_rects));
         XVGAtlasRect* rect = xcl->atlas_rects + num_rects;
-        XVG_ASSERT(rect->x + rect->w < XVG_ATLAS_WIDTH);
+        XVG_ASSERT(rect->x * XVG_ATLAS_CELL + rect->w < XVG_ATLAS_WIDTH);
         return *rect;
     }
 
@@ -2238,11 +2266,11 @@ const XVGTextLayout* xvg_create_text_layout(
         return &stub;
 
     XVG_ASSERT(font_size > 0);
-    XVG_ASSERT(font_size < (XVG_ATLAS_HEIGHT / 2));
+    XVG_ASSERT(font_size <= XVG_MAX_FONT_SIZE);
     if (font_size < 6) // Can text be smaller than 6?
         font_size = 6;
-    if (font_size > (XVG_ATLAS_HEIGHT / 2) - 1)
-        font_size = (XVG_ATLAS_HEIGHT / 2) - 1;
+    if (font_size > XVG_MAX_FONT_SIZE)
+        font_size = XVG_MAX_FONT_SIZE;
 
     // 0 puts all multiline text on the same line. 0 is a good default for most things, so make 0 1...
     if (line_height_scale <= 0)
@@ -2913,12 +2941,12 @@ void xvg_init(XVG* xcl)
     xarr_setcap(xcl->atlas_rects, 256);
     xarr_setlen(xcl->atlas_rects, 0);
     xcl->atlases[0] = _xvg_create_new_atlas();
-    xarr_setlen(xcl->current_atlas.nodes, (XVG_ATLAS_WIDTH * 2));
+    xarr_setlen(xcl->current_atlas.nodes, (XVG_ATLAS_CELLS * 2));
 
     stbrp_init_target(
         &xcl->current_atlas.rectpack_ctx,
-        XVG_ATLAS_WIDTH - RECTPACK_PADDING,
-        XVG_ATLAS_HEIGHT - RECTPACK_PADDING,
+        XVG_ATLAS_CELLS,
+        XVG_ATLAS_CELLS,
         xcl->current_atlas.nodes,
         xarr_len(xcl->current_atlas.nodes));
 
@@ -3066,8 +3094,9 @@ void xvg_clear_atlases(XVG* xcl)
         if (atlas->img_data)
         {
             memset(atlas->img_data, 0, XVG_ATLAS_HEIGHT * XVG_ATLAS_ROW_STRIDE);
-            atlas->dirty = true;
-            atlas->full  = false;
+            atlas->dirty_y0 = 0;
+            atlas->dirty_y1 = XVG_ATLAS_HEIGHT;
+            atlas->full     = false;
         }
     }
 
@@ -3075,8 +3104,8 @@ void xvg_clear_atlases(XVG* xcl)
     memset(&xcl->current_atlas.rectpack_ctx, 0, sizeof(xcl->current_atlas.rectpack_ctx));
     stbrp_init_target(
         &xcl->current_atlas.rectpack_ctx,
-        XVG_ATLAS_WIDTH - RECTPACK_PADDING,
-        XVG_ATLAS_HEIGHT - RECTPACK_PADDING,
+        XVG_ATLAS_CELLS,
+        XVG_ATLAS_CELLS,
         xcl->current_atlas.nodes,
         xarr_len(xcl->current_atlas.nodes));
 }
@@ -3089,20 +3118,28 @@ void xvg_end_frame(XVG* xcl)
     for (int i = 0; i < XVG_ARRLEN(xcl->atlases); i++)
     {
         XVGAtlas* atlas = &xcl->atlases[i];
-        if (atlas->dirty)
+        if (atlas->dirty_y1 > atlas->dirty_y0)
         {
             // Images can't be written to from the CPU persistently, only copied into from a staging buffer.
-            // Must happen outside a pass
-            sg_view_desc desc = sg_query_view_desc(atlas->img_view);
+            // Must happen outside a pass. Only the rows written since the last upload: rows are contiguous in
+            // img_data, so they go to the start of the staging buffer and from there to the same rows of the image
+            const int    y0         = atlas->dirty_y0;
+            const int    num_rows   = atlas->dirty_y1 - y0;
+            sg_view_desc desc       = sg_query_view_desc(atlas->img_view);
             sg_write_buffer_transient(&(sg_write_buffer_desc){
-                .src.data   = {.ptr = atlas->img_data, .size = XVG_ATLAS_HEIGHT * XVG_ATLAS_ROW_STRIDE},
+                .src.data   = {.ptr = atlas->img_data + (size_t)y0 * XVG_ATLAS_ROW_STRIDE,
+                               .size = (size_t)num_rows * XVG_ATLAS_ROW_STRIDE},
                 .dst.buffer = atlas->staging,
             });
             sg_copy_buffer_to_image(&(sg_copy_buffer_to_image_desc){
-                .src.buffer = atlas->staging,
-                .dst.image  = desc.texture.image,
+                .src = {.buffer          = atlas->staging,
+                        .bytes_per_row   = XVG_ATLAS_ROW_STRIDE,
+                        .bytes_per_slice = num_rows * XVG_ATLAS_ROW_STRIDE},
+                .dst = {.image = desc.texture.image, .y = y0},
+                .size = {.width = XVG_ATLAS_WIDTH, .height = num_rows, .num_slices = 1},
             });
-            atlas->dirty = false;
+            atlas->dirty_y0 = 0;
+            atlas->dirty_y1 = 0;
         }
     }
 }
