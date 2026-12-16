@@ -6,6 +6,7 @@
 #include "xvg_shaders.glsl.h"
 #include <linked_arena.h>
 #include <stb_rect_pack.h>
+#include <string.h>
 #include <xhl/font.h>
 #include <xhl/vector.h>
 
@@ -270,6 +271,10 @@ typedef struct XVG
 
     float backingScaleFactor;
 
+    // Set by xvg_invalidate(). The next frame must draw in full, whatever its hash. Cleared by
+    // xvg_invalidate_done() once a frame's GPU work has run
+    bool invalidate_pending;
+
     XVGAtlasRect* atlas_rects;
 
     struct
@@ -335,7 +340,6 @@ typedef struct XVGCommandSetScissor
 {
     int x, y, w, h;
 } XVGCommandSetScissor;
-typedef struct XVGCommandSetScissor XVGCommandSetViewport;
 
 typedef struct XVGCommandDraw
 {
@@ -354,28 +358,18 @@ typedef struct XVGCommandCustom
 {
     void*         uptr;
     XVGCustomFunc func;
+    // Set by xvg_command_custom_draw(). A plain xvg_command_custom() isn't tracked: it redraws everything
+    bool     tracked;
+    uint32_t inputs_hash; // Changes whenever anything func reads changes
+    xvec4f   bounds;      // Logical pixels of the pass; everything func draws
 } XVGCommandCustom;
 
 typedef struct XVGCommandCustomPass
 {
-    uint64_t      inputs_hash; // Changes whenever anything func reads changes
+    uint32_t      inputs_hash; // Changes whenever anything func reads changes
     void*         uptr;
     XVGCustomFunc func;
 } XVGCommandCustomPass;
-
-// A custom shader draw recorded as data. Everything the draw depends on is in here, and replay reads nothing else
-typedef struct XVGCustomUniforms { int slot; const void* ptr; size_t size; } XVGCustomUniforms;
-typedef struct XVGCustomUpload   { sg_buffer buffer; const void* ptr; size_t size; } XVGCustomUpload;
-
-typedef struct XVGCustomDraw
-{
-    sg_pipeline       pipeline;
-    sg_bindings       bindings;
-    XVGCustomUniforms uniforms[4];  // slot/size 0 = unused
-    XVGCustomUpload   uploads[4];   // buffer.id 0 = unused
-    int               base_element, num_elements, num_instances;
-    xvec4f            bounds;       // logical pixels of the pass; everything the shader draws
-} XVGCustomDraw;
 
 typedef enum XVGCommandType
 {
@@ -383,10 +377,8 @@ typedef enum XVGCommandType
     XVG_CMD_BEGIN_PASS,
     XVG_CMD_END_PASS,
     XVG_CMD_SET_SCISSOR,
-    XVG_CMD_SET_VIEWPORT,
     XVG_CMD_DRAW,
     XVG_CMD_CUSTOM,
-    XVG_CMD_CUSTOM_DRAW,
     XVG_CMD_CUSTOM_PASS,
 } XVGCommandType;
 
@@ -402,9 +394,7 @@ typedef struct XVGCommand
         XVGCommandBeginPass   beginPass;
         XVGCommandDraw        draw;
         XVGCommandSetScissor  scissor;
-        XVGCommandSetViewport viewport;
         XVGCommandCustom      custom;
-        const XVGCustomDraw*  custom_draw; // Copy in xvg->frame_arena
         XVGCommandCustomPass  custom_pass;
     };
 
@@ -486,17 +476,20 @@ XVGCommandList* xvg_command_list_create(XVG*);
 void xvg_command_begin_pass(XVGCommandList*, const sg_pass*, float width, float height, const char* label);
 void xvg_command_end_pass(XVGCommandList*, const char* label);
 void xvg_command_set_scissor(XVGCommandList*, int x, int y, int w, int h, const char* label);
-void xvg_command_set_viewport(XVGCommandList*, int x, int y, int w, int h, const char* label);
 void xvg_command_batch_draw(XVGCommandList*, const char* label);
 void xvg_command_custom(XVGCommandList*, void* uptr, XVGCustomFunc func, const char* label);
-// Copies the draw, its uniform bytes and its upload bytes, so your memory can change or go away after the call.
-// Each uploads[] buffer is written once per frame before any pass: a buffer can only appear once per frame.
-// Every storage buffer you bind must be in uploads[] this frame, or be immutable.
-// bounds must cover everything the shader draws. Nothing clips to it
-void xvg_command_custom_draw(XVGCommandList*, const XVGCustomDraw*, const char* label);
+// Calls func at replay, inside the current pass, like xvg_command_custom(). inputs_hash must change whenever anything
+// func reads changes. bounds are logical pixels of the pass and must cover everything func draws. Nothing clips to it
+void xvg_command_custom_draw(
+    XVGCommandList*,
+    uint32_t      inputs_hash,
+    xvec4f        bounds,
+    void*         uptr,
+    XVGCustomFunc func,
+    const char*   label);
 // Calls func once at replay, outside any pass. func may begin and end its own passes.
 // inputs_hash must change whenever anything func reads changes
-void xvg_command_custom_pass(XVGCommandList*, uint64_t inputs_hash, void* uptr, XVGCustomFunc func, const char* label);
+void xvg_command_custom_pass(XVGCommandList*, uint32_t inputs_hash, void* uptr, XVGCustomFunc func, const char* label);
 
 // You use this can reorder items in the list
 typedef struct XVGCommandListRange
@@ -518,6 +511,11 @@ void xvg_command_list_range_scale_opacity(XVGCommandList* xcl, const XVGCommandL
 
 void xvg_begin_frame(XVG*);
 void xvg_end_frame(XVG*);
+// Forces the next frame to draw in full. Call it on the first frame, resize, a backingScaleFactor change, recreation of
+// a render target, device loss, and anything else whose effect on the window you don't trust
+static void xvg_invalidate(XVG* xvg) { xvg->invalidate_pending = true; }
+// Call once a frame's GPU work has run. A frame that skipped its GPU work leaves the invalidate pending
+static void xvg_invalidate_done(XVG* xvg) { xvg->invalidate_pending = false; }
 // Empties every glyph & icon atlas immediately, so text and icons are rasterised again as they're drawn.
 // It's recommended to call this at the beginning of a frame eg. after display scaling
 // Text layouts kept across frames (eg. xvg_copy_text_layout_with_arena) point at emptied atlas rects
@@ -544,6 +542,27 @@ static uint32_t xvg_texture_generation(const XVG* xvg, sg_view texture)
     const uint32_t slot = xvg_texture_slot(texture);
     XVG_ASSERT(slot < XVG_TEXTURE_GENERATIONS_CAPACITY);
     return slot < XVG_TEXTURE_GENERATIONS_CAPACITY ? xvg->texture_generations[slot] : 0;
+}
+
+// 32-bit FNV-1a, folding 32-bit words rather than bytes. A trailing partial word is zero padded
+#define XVG_HASH_SEED 2166136261u
+static uint32_t xvg_hash_words(uint32_t h, const void* data, size_t size)
+{
+    const unsigned char* p = (const unsigned char*)data;
+    size_t               i = 0;
+    for (; i + 4 <= size; i += 4)
+    {
+        uint32_t w;
+        memcpy(&w, p + i, 4);
+        h = (h ^ w) * 16777619u;
+    }
+    if (i < size)
+    {
+        uint32_t w = 0;
+        memcpy(&w, p + i, size - i);
+        h = (h ^ w) * 16777619u;
+    }
+    return h;
 }
 
 // Shapes
@@ -864,19 +883,6 @@ void xvg_command_set_scissor(XVGCommandList* xcl, int x, int y, int w, int h, co
     ss->h       = h * scale;
 }
 
-void xvg_command_set_viewport(XVGCommandList* xcl, int x, int y, int w, int h, const char* label)
-{
-    xvg_command_batch_draw(xcl, XVG_LABEL("xvg_command_set_viewport()"));
-
-    XVGCommand*            cmd = _xvg_get_command(xcl, XVG_CMD_SET_VIEWPORT, label);
-    XVGCommandSetViewport* sv  = &cmd->viewport;
-
-    sv->x = x;
-    sv->y = y;
-    sv->w = w;
-    sv->h = h;
-}
-
 void xvg_command_batch_draw(XVGCommandList* xcl, const char* label)
 {
     if (xcl->frame.draw.shape_buffer_start == xcl->frame.num_shapes &&
@@ -909,48 +915,31 @@ void xvg_command_custom(XVGCommandList* xcl, void* uptr, XVGCustomFunc func, con
     custom->func = func;
 }
 
-void xvg_command_custom_draw(XVGCommandList* xcl, const XVGCustomDraw* draw, const char* label)
+void xvg_command_custom_draw(
+    XVGCommandList* xcl,
+    uint32_t        inputs_hash,
+    xvec4f          bounds,
+    void*           uptr,
+    XVGCustomFunc   func,
+    const char*     label)
 {
-    XVG* xvg = xcl->xvg;
-    // Record between xvg_begin_frame() and xvg_end_frame(). The copies live in xvg->frame_arena, which is cleared by
-    // the next xvg_begin_frame(), so they're still there when the list is replayed after xvg_end_frame()
-    XVG_ASSERT(xvg->arena_top != NULL);
-    XVG_ASSERT(draw->pipeline.id);
-    XVG_ASSERT(draw->bounds.w >= 0 && draw->bounds.h >= 0);
-
+    XVG_ASSERT(func);
+    XVG_ASSERT(bounds.w >= 0 && bounds.h >= 0);
     xvg_command_batch_draw(xcl, XVG_LABEL("xvg_command_custom_draw()"));
 
-    XVGCustomDraw* copy = linked_arena_alloc(xvg->frame_arena, sizeof(*copy));
-    *copy               = *draw;
-    for (int i = 0; i < XVG_ARRLEN(copy->uniforms); i++)
-    {
-        XVGCustomUniforms* u = &copy->uniforms[i];
-        if (u->size == 0)
-            continue;
-        XVG_ASSERT(u->ptr);
-        void* bytes = linked_arena_alloc(xvg->frame_arena, u->size);
-        memcpy(bytes, u->ptr, u->size);
-        u->ptr = bytes;
-    }
-    for (int i = 0; i < XVG_ARRLEN(copy->uploads); i++)
-    {
-        XVGCustomUpload* up = &copy->uploads[i];
-        if (up->buffer.id == 0 || up->size == 0)
-            continue;
-        XVG_ASSERT(up->ptr);
-        XVG_ASSERT(up->size <= sg_query_buffer_size(up->buffer));
-        void* bytes = linked_arena_alloc(xvg->frame_arena, up->size);
-        memcpy(bytes, up->ptr, up->size);
-        up->ptr = bytes;
-    }
+    XVGCommand*       cmd    = _xvg_get_command(xcl, XVG_CMD_CUSTOM, label);
+    XVGCommandCustom* custom = &cmd->custom;
 
-    XVGCommand* cmd  = _xvg_get_command(xcl, XVG_CMD_CUSTOM_DRAW, label);
-    cmd->custom_draw = copy;
+    custom->uptr        = uptr;
+    custom->func        = func;
+    custom->tracked     = true;
+    custom->inputs_hash = inputs_hash;
+    custom->bounds      = bounds;
 }
 
 void xvg_command_custom_pass(
     XVGCommandList* xcl,
-    uint64_t        inputs_hash,
+    uint32_t        inputs_hash,
     void*           uptr,
     XVGCustomFunc   func,
     const char*     label)
@@ -3096,7 +3085,10 @@ void xvg_end_frame(XVG* xcl)
     }
 }
 
-void xvg_command_list_begin_frame(XVGCommandList* xcl) { memset(&xcl->frame, 0, sizeof(xcl->frame)); }
+void xvg_command_list_begin_frame(XVGCommandList* xcl)
+{
+    memset(&xcl->frame, 0, sizeof(xcl->frame));
+}
 
 void xvg_command_list_end_frame(XVGCommandList* xcl)
 {
@@ -3138,41 +3130,6 @@ void xvg_command_list_end_frame(XVGCommandList* xcl)
         sg_range range     = {.ptr = xcl->text, .size = num_bytes};
         sg_write_buffer_transient(&(sg_write_buffer_desc){.src.data = range, .dst.buffer = xcl->text_sbo});
     }
-    // Custom draw uploads, in replay order. Each buffer is written once: if it's in more than one draw, the first wins
-    sg_buffer uploaded_buffers[XVG_COMMANDS_CAPACITY];
-    int       num_uploaded_buffers = 0;
-    {
-        int cmd_idx        = xcl->frame.first_command_idx;
-        int inf_protection = 0;
-        while (cmd_idx > 0 && cmd_idx < XVG_ARRLEN(xcl->commands) && inf_protection++ < XVG_ARRLEN(xcl->commands))
-        {
-            const XVGCommand* cmd = xcl->commands + cmd_idx;
-            if (cmd->type == XVG_CMD_CUSTOM_DRAW)
-            {
-                for (int i = 0; i < XVG_ARRLEN(cmd->custom_draw->uploads); i++)
-                {
-                    const XVGCustomUpload* up = &cmd->custom_draw->uploads[i];
-                    if (up->buffer.id == 0 || up->size == 0)
-                        continue;
-
-                    bool seen = false;
-                    for (int j = 0; j < num_uploaded_buffers && !seen; j++)
-                        seen = uploaded_buffers[j].id == up->buffer.id;
-                    XVG_ASSERT(!seen); // Only one draw per frame can upload to a buffer
-                    XVG_ASSERT(num_uploaded_buffers < XVG_ARRLEN(uploaded_buffers));
-                    if (seen || num_uploaded_buffers >= XVG_ARRLEN(uploaded_buffers))
-                        continue;
-
-                    uploaded_buffers[num_uploaded_buffers++] = up->buffer;
-                    sg_write_buffer_transient(&(sg_write_buffer_desc){
-                        .src.data   = {.ptr = up->ptr, .size = up->size},
-                        .dst.buffer = up->buffer,
-                    });
-                }
-            }
-            cmd_idx = cmd->next_idx;
-        }
-    }
 
     // Process commands
     // Logical size of the current pass's render target. Set by each pass, in the order they're replayed
@@ -3208,12 +3165,6 @@ void xvg_command_list_end_frame(XVGCommandList* xcl)
             sg_apply_scissor_rect(s->x, s->y, s->w, s->h, true);
             break;
         }
-        case XVG_CMD_SET_VIEWPORT:
-        {
-            XVGCommandSetViewport* s = &cmd->viewport;
-            sg_apply_viewport(s->x, s->y, s->w, s->h, true);
-            break;
-        }
         case XVG_CMD_CUSTOM:
         {
             XVGCommandCustom* custom = &cmd->custom;
@@ -3224,55 +3175,6 @@ void xvg_command_list_end_frame(XVGCommandList* xcl)
         {
             XVGCommandCustomPass* custom = &cmd->custom_pass;
             custom->func(custom->uptr);
-            break;
-        }
-        case XVG_CMD_CUSTOM_DRAW:
-        {
-            const XVGCustomDraw* d = cmd->custom_draw;
-
-#ifndef NDEBUG
-            // Every bound storage buffer must be uploaded this frame or be immutable. Otherwise its contents can change
-            // without anything recorded here changing
-            for (int i = 0; i < XVG_ARRLEN(d->bindings.views); i++)
-            {
-                const sg_view view = d->bindings.views[i];
-                if (view.id == 0)
-                    continue;
-                const sg_view_type view_type = sg_query_view_type(view);
-                if (view_type != SG_VIEWTYPE_STORAGEBUFFER)
-                    continue;
-
-                const sg_buffer       buf       = sg_query_view_buffer(view);
-                const sg_buffer_usage usage     = sg_query_buffer_usage(buf);
-                const bool            immutable = !usage.write_transient && !usage.copy_dst;
-                bool                  uploaded  = false;
-                for (int j = 0; j < num_uploaded_buffers && !uploaded; j++)
-                    uploaded = uploaded_buffers[j].id == buf.id;
-                XVG_ASSERT(uploaded || immutable);
-            }
-#endif
-
-            sg_apply_pipeline(d->pipeline);
-            // Draws that make their vertices from sg_draw indices bind nothing. sokol drops the draw if given empty
-            // bindings, so only apply them when something is set
-            {
-                bool has_bindings = d->bindings.index_buffer.id != 0;
-                for (int i = 0; i < XVG_ARRLEN(d->bindings.vertex_buffers) && !has_bindings; i++)
-                    has_bindings = d->bindings.vertex_buffers[i].id != 0;
-                for (int i = 0; i < XVG_ARRLEN(d->bindings.views) && !has_bindings; i++)
-                    has_bindings = d->bindings.views[i].id != 0;
-                for (int i = 0; i < XVG_ARRLEN(d->bindings.samplers) && !has_bindings; i++)
-                    has_bindings = d->bindings.samplers[i].id != 0;
-                if (has_bindings)
-                    sg_apply_bindings(&d->bindings);
-            }
-            for (int i = 0; i < XVG_ARRLEN(d->uniforms); i++)
-            {
-                const XVGCustomUniforms* u = &d->uniforms[i];
-                if (u->size)
-                    sg_apply_uniforms(u->slot, &(sg_range){.ptr = u->ptr, .size = u->size});
-            }
-            sg_draw(d->base_element, d->num_elements, d->num_instances);
             break;
         }
         case XVG_CMD_DRAW:
