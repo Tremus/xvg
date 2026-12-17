@@ -323,10 +323,31 @@ typedef struct XVG
 #endif
     // See xvg_texture_bump(). Indexed by xvg_texture_slot(). Flat so it can be uploaded as a buffer as is
     uint32_t texture_generations[XVG_TEXTURE_GENERATIONS_CAPACITY];
+    // Offscreen pass reuse, see xvg_command_end_pass(). Indexed by the slot of the colour attachment view: the hash of
+    // the last pass recorded on that target. 0 when that pass can't be skipped, so the next one on the target runs
+    uint32_t pass_hashes[XVG_TEXTURE_GENERATIONS_CAPACITY];
+
+    // Runtime flag for the compute painter. Off: every frame is drawn on the raster pipelines, as before
+    bool paint_enabled;
 
     sg_pipeline pip_shapes;
     sg_pipeline pip_text_grey; // R8 atlases, normal alpha blending
     sg_pipeline pip_text_lcd;  // RGBA8 atlases, dual-source blending. id 0 when the backend doesn't support it
+
+    // GPU binning, see xvg_command_list_bin_paint(). id 0 when the backend has no compute
+    sg_pipeline pip_bin_clear;
+    sg_pipeline pip_bin_items;
+    sg_pipeline pip_bin_tiles;
+    sg_pipeline pip_bin_mark;
+    sg_pipeline pip_bin_args;
+    // Writes the gate buffer's final gate word and gated args, see xvg_command_list_gate_args()
+    sg_pipeline pip_gate_args;
+    // Compute painter, see xvg_command_list_end_frame(). id 0 when the backend has no compute
+    sg_pipeline pip_paint;
+    // Debug overlay of the painter, see xvg_command_paint_overlay()
+    sg_pipeline pip_paint_overlay;
+    // Clears an effect's region of the effects texture. Made with the first effects texture, in its pixel format
+    sg_pipeline pip_effect_clear;
 } XVG;
 
 // Commands
@@ -334,7 +355,16 @@ typedef struct XVGCommandBeginPass
 {
     int   pass_idx;
     float width, height;
+    // Set by xvg_command_end_pass(): the pass's hash is unchanged, so replay skips it up to its end pass
+    bool skip;
 } XVGCommandBeginPass;
+
+typedef struct XVGCommandEndPass
+{
+    // Scene segments: the painter paints the scene from the items before this, so passes after it (blur captures,
+    // the composite) see the scene as it is here. Set by xvg_command_list_build_paint()
+    uint32_t paint_cutoff;
+} XVGCommandEndPass;
 
 typedef struct XVGCommandSetScissor
 {
@@ -351,6 +381,68 @@ typedef struct XVGCommandDraw
     int text_buffer_start;
     int text_buffer_end;
 } XVGCommandDraw;
+
+// Compute painter. Layouts are std430 and shared with the painter block of xvg_shaders.glsl
+enum
+{
+    XVG_PAINT_SHAPE  = 0,
+    XVG_PAINT_GLYPH  = 1,
+    XVG_PAINT_EFFECT = 2,
+};
+#define XVG_PAINT_FLAG_NEAREST (1u << 8) // in kind_flags; otherwise the linear sampler
+
+// One per run of items: a draw's shapes, a draw's glyphs, or an effect. Written by the CPU
+typedef struct XVGPaintDraw
+{
+    uint32_t item_start;    // index of this run's first item
+    uint32_t item_count;    //
+    uint32_t kind_flags;    // kind in bits 0-7, XVG_PAINT_FLAG_NEAREST
+    uint32_t first_index;   // first index into shapes[] or text[]; 0 for effects
+    uint32_t clip_idx;      // into clips[]
+    uint32_t tex_map;       // shapes: byte (tex_idx - 1) is the texture table entry. Effects: byte 0
+    uint32_t _pad[2];       //
+    float    scale[2];      // device px per shape logical px, or per glyph px
+    int32_t  effect_src[2]; // effects: top-left of the region in the effects texture, device px
+    int32_t  effect_dst[4]; // effects: x0, y0, x1, y1 on the target, device px, half-open
+} XVGPaintDraw;
+_Static_assert(sizeof(XVGPaintDraw) == 64, "Must match the std430 layout in xvg_shaders.glsl");
+
+typedef struct XVGPaintTexture
+{
+    int32_t  width;      // texels; 1 for entry 0
+    int32_t  height;     //
+    uint32_t view_id;    // sg_view id
+    uint32_t generation; // xvg_texture_generation()
+} XVGPaintTexture;
+_Static_assert(sizeof(XVGPaintTexture) == 16, "Must match the std430 layout in xvg_shaders.glsl");
+// Texture table: 0 no texture, 1-14 the frame's other textures in first-use order, 15-22 glyph atlases 1-8
+#define XVG_PAINT_TEXTURES_LEN     23
+#define XVG_PAINT_TEXTURES_OTHER   14
+#define XVG_PAINT_TEXTURES_ATLAS_0 14 // entry of atlas_idx a is XVG_PAINT_TEXTURES_ATLAS_0 + a
+#define XVG_PAINT_VIEW_OF_ENTRY    8  // painter view slot of texture table entry e is 8 + e
+#define XVG_PAINT_SMP_LINEAR       0
+#define XVG_PAINT_SMP_NEAREST      1
+
+// Written by the GPU item pass
+typedef struct XVGPaintItem
+{
+    uint32_t kind_flags; // copied from its draw record
+    uint32_t index;      // into shapes[] or text[]; 0 for effects
+    uint32_t draw_idx;   // into draws[]
+    uint32_t clip_idx;   // copied from its draw record
+    int32_t  bounds[4];  // x0, y0, x1, y1 device px, half-open, already ∩ clip and target. Empty: never binned
+} XVGPaintItem;
+_Static_assert(sizeof(XVGPaintItem) == 32, "Must match the std430 layout in xvg_shaders.glsl");
+
+// A tracked custom draw in a scene segment, rendered into its own region of the effects texture before the painter
+typedef struct XVGPaintEffect
+{
+    int      cmd_idx;     // its XVG_CMD_CUSTOM in xcl->commands
+    uint32_t inputs_hash; // copied from the command
+    int32_t  src[2];      // top-left of its region in the effects texture, device px
+    int32_t  dst[4];      // x0, y0, x1, y1 on the target, device px, half-open: bounds ∩ clip ∩ target
+    bool     render;      // false: hash and region match last frame's, so the texture still holds it
+} XVGPaintEffect;
 
 typedef void (*XVGCustomFunc)(void* uptr);
 
@@ -369,6 +461,7 @@ typedef struct XVGCommandCustomPass
     uint32_t      inputs_hash; // Changes whenever anything func reads changes
     void*         uptr;
     XVGCustomFunc func;
+    bool          gated; // xvg_command_custom_pass_gated(): the scene paint before it dispatches from the gated args
 } XVGCommandCustomPass;
 
 typedef enum XVGCommandType
@@ -392,6 +485,7 @@ typedef struct XVGCommand
         void* data;
 
         XVGCommandBeginPass   beginPass;
+        XVGCommandEndPass     endPass;
         XVGCommandDraw        draw;
         XVGCommandSetScissor  scissor;
         XVGCommandCustom      custom;
@@ -416,6 +510,10 @@ typedef struct XVGCommandList
     sg_buffer text_sbo;
     sg_view   text_sbv;
 
+#define XVG_PAINT_DIRTY_RECTS_CAPACITY 16 // The size of u_dirty_rects in xvg_shaders.glsl
+#define XVG_GATE_CAPACITY 16              // Gated passes per frame. The size of u_watch_rects in xvg_shaders.glsl
+#define XVG_GATE_RECTS_CAPACITY 16        // The size of u_gate_rects in xvg_shaders.glsl
+#define XVG_GATE_ARGS_CAPACITY 32         // The size of u_gate_args in xvg_shaders.glsl
     struct
     {
         int first_command_idx;
@@ -423,16 +521,95 @@ typedef struct XVGCommandList
 
         XVGCommandDraw draw;
 
+        int pass_begin_idx; // XVG_CMD_BEGIN_PASS of the pass being recorded. 0 outside a pass
+
         unsigned num_commands;
         unsigned num_passes;
         unsigned num_shapes;
         unsigned num_line_segments;
         unsigned num_text;
+
+        // Forced-dirty rects (plan §4 step 4) of xvg_command_list_force_dirty(), device px of the scene, half-open
+        unsigned num_dirty_rects;
+        int32_t  dirty_rects[XVG_PAINT_DIRTY_RECTS_CAPACITY][4];
+
+        // The gate (plan §7). One inputs_hash and watch rect per gated pass, in record order, device px, half-open
+        unsigned num_gated;
+        uint32_t gated_hashes[XVG_GATE_CAPACITY];
+        int32_t  watch_rects[XVG_GATE_CAPACITY][4];
+        // xvg_command_list_gate_force_dirty()
+        unsigned num_gate_rects;
+        int32_t  gate_rects[XVG_GATE_RECTS_CAPACITY][4];
+        // xvg_command_list_gate_args(): base x, y, z, unused
+        unsigned num_gate_args;
+        int32_t  gate_args[XVG_GATE_ARGS_CAPACITY][4];
+        // xvg_command_list_gate_open(), or a gated pass whose hash or count differs from last frame's (end_frame)
+        bool gate_open;
     } frame;
 
 #ifndef XVG_COMMANDS_CAPACITY
 #define XVG_COMMANDS_CAPACITY 128
 #endif
+#define XVG_PAINT_DRAWS_CAPACITY (2 * XVG_COMMANDS_CAPACITY)
+#define XVG_PAINT_CLIPS_CAPACITY XVG_COMMANDS_CAPACITY
+#ifndef XVG_PAINT_EFFECTS_CAPACITY
+#define XVG_PAINT_EFFECTS_CAPACITY 32
+#endif
+
+    // Built by xvg_command_list_build_paint(). All scene segments of the frame as one scene
+    struct
+    {
+        int32_t  target_size[2]; // device px of the scene target
+        unsigned num_draws;
+        unsigned num_clips;
+        unsigned num_items;
+        // The frame is drawn on the raster pipelines: the painter is off or unavailable, the paint wasn't built this
+        // frame, or a custom command is in a scene segment
+        bool raster_only;
+
+        XVGPaintDraw draws[XVG_PAINT_DRAWS_CAPACITY];
+        int32_t      clips[XVG_PAINT_CLIPS_CAPACITY][4]; // x0, y0, x1, y1 device px, half-open
+
+        // Effects (plan §6): this frame's, and the ones the effects texture holds from the last painted frame
+        unsigned       num_effects;
+        unsigned       num_effects_prev;
+        XVGPaintEffect effects[XVG_PAINT_EFFECTS_CAPACITY];
+        XVGPaintEffect effects_prev[XVG_PAINT_EFFECTS_CAPACITY];
+        // Scene's width and pixel format; regions are shelf packed with a one-tile transparent gutter. Regrown only
+        sg_image effects_img;
+        sg_view  effects_att, effects_tex;
+
+        // Built only while xvg->paint_enabled. Uploaded as the painter's textures[] buffer
+        XVGPaintTexture textures[XVG_PAINT_TEXTURES_LEN];
+        // Texture views and samplers per the painter slot map. Storage buffers and the output image are not set here
+        sg_bindings bindings;
+
+        // GPU buffers of xvg_command_list_bin_paint(). Sized for the target and item count, regrown only
+        sg_buffer draws_sbo, clips_sbo, items_sbo, coarse_sbo, tile_items_sbo, tile_counts_sbo;
+        sg_view   draws_sbv, clips_sbv, items_sbv, coarse_sbv, tile_items_sbv, tile_counts_sbv;
+        // textures[] for the painter, and XVG::texture_generations for the item hashes
+        sg_buffer textures_sbo, generations_sbo;
+        sg_view   textures_sbv, generations_sbv;
+        // One uint32_t FNV-1a hash per item (plan §4 step 1), written by the item pass for the tile hashes
+        sg_buffer item_hashes_sbo;
+        sg_view   item_hashes_sbv;
+        // Target size the tile hashes in tile_counts were binned at. {0, 0} after a raster frame: the hashes are stale,
+        // so the next binning repaints every tile
+        int32_t hashed_size[2];
+
+        // Gate buffer, layout: see xvg_bin_common in xvg_shaders.glsl. Storage and indirect. Made with the list when
+        // the backend has compute, else id 0. Written on the GPU every frame that has gated passes or gated args
+        sg_buffer gate_sbo;
+        sg_view   gate_sbv;
+        // Last frame's gated passes' inputs_hash, compared at end_frame to open the gate
+        unsigned num_gated_prev;
+        uint32_t gated_hashes_prev[XVG_GATE_CAPACITY];
+
+        // Debug overlay, see xvg_command_paint_overlay(). Set by its last call, read when the frame is replayed
+        bool     overlay_flash;
+        int32_t  overlay_counter[2];
+        uint32_t overlay_frame; // Cycles the flash tint
+    } paint;
 #ifndef XVG_PASS_CAPACITY
 #define XVG_PASS_CAPACITY 16
 #endif
@@ -474,7 +651,12 @@ XVGCommandList* xvg_command_list_create(XVG*);
 
 // width & height are the logical size of the pass's render target
 void xvg_command_begin_pass(XVGCommandList*, const sg_pass*, float width, float height, const char* label);
-void xvg_command_end_pass(XVGCommandList*, const char* label);
+// Returns whether the pass will run. An offscreen pass made only of custom draws (xvg_command_custom_draw(), plus
+// scissors) that clears its target is skipped when its hash (target, pass action, size, scissors and each draw's
+// inputs_hash) matches the last pass recorded on that target. Its target then keeps last frame's pixels, so only bump
+// the target's texture generation when this returns true. Any other pass always runs. A target written outside xvg
+// passes (eg. raw sokol calls in a custom pass) must never also be the target of a skippable pass
+bool xvg_command_end_pass(XVGCommandList*, const char* label);
 void xvg_command_set_scissor(XVGCommandList*, int x, int y, int w, int h, const char* label);
 void xvg_command_batch_draw(XVGCommandList*, const char* label);
 void xvg_command_custom(XVGCommandList*, void* uptr, XVGCustomFunc func, const char* label);
@@ -489,7 +671,12 @@ void xvg_command_custom_draw(
     const char*   label);
 // Calls func once at replay, outside any pass. func may begin and end its own passes.
 // inputs_hash must change whenever anything func reads changes
-void xvg_command_custom_pass(XVGCommandList*, uint32_t inputs_hash, void* uptr, XVGCustomFunc func, const char* label);
+void xvg_command_custom_pass(
+    XVGCommandList* xcl,
+    uint32_t        inputs_hash,
+    void*           uptr,
+    XVGCustomFunc   func,
+    const char*     label);
 
 // You use this can reorder items in the list
 typedef struct XVGCommandListRange
@@ -524,6 +711,58 @@ static void xvg_invalidate_done(XVG* xvg) { xvg->invalidate_pending = false; }
 void xvg_clear_atlases(XVG*);
 void xvg_command_list_begin_frame(XVGCommandList* xcl);
 void xvg_command_list_end_frame(XVGCommandList* xcl);
+// Fills xcl->paint from the frame's commands. Scene segments are the passes whose colour attachment is scene.
+// scene_storage is a storage image view of the same image, the painter's output (id 0: drawn raster).
+// Call after recording and before xvg_command_list_end_frame(). While xvg->paint_enabled and the frame isn't
+// raster_only, xvg_command_list_end_frame() paints the scene segments with the compute painter instead of replaying them
+void xvg_command_list_build_paint(XVGCommandList* xcl, sg_view scene, sg_view scene_storage);
+// GPU item pass, binning, tile hashes and compare (plan §4 steps 0-4) of the paint built by
+// xvg_command_list_build_paint(). Uploads draws[] and clips[], grows the buffers, then runs its own compute pass: clear,
+// item pass, fine binning and tile hash of every tile, dispatch args. Fills xcl->paint.items_sbv, tile_items_sbv and
+// tile_counts_sbv for the painter, which is dispatched indirectly over the dirty tiles. Call outside any pass.
+// tile_counts layout: see xvg_bin_common in xvg_shaders.glsl. Nothing is read back
+void xvg_command_list_bin_paint(XVGCommandList* xcl);
+// Marks a device px rect of the scene (x0, y0, x1, y1, half-open) dirty this frame whatever its tile hashes say. For
+// passes that read the scene mid-frame, eg. a capture: outside dirty tiles the scene holds last frame's finished image
+void xvg_command_list_force_dirty(XVGCommandList* xcl, const int32_t rect[4]);
+
+// The gate (one per command list): decides on the GPU, with nothing read back, whether gated work runs this frame.
+// It opens when a tile meeting a watch rect changed (tile hash differs from last frame's, or an invalidate), when a
+// gated pass's inputs_hash or the number of gated passes differs from last frame's, or on
+// xvg_command_list_gate_open(). Frames drawn raster always open it. While it's open the watch rects and the gate
+// rects are forced dirty; while closed they aren't. Every item that samples something gated work writes must lie in
+// a watch rect or gate rect, or it keeps stale pixels.
+//
+// Like xvg_command_custom_pass(), but for gated work, eg. a capture of the scene. func runs at replay every frame, so
+// it should record only indirect dispatches from the gate buffer (xvg_command_list_gate_args()). The scene paint just
+// before it dispatches from the gated capture-paint args, so it paints nothing while the gate is closed.
+// watch_rect: device px of the scene, half-open, covering everything the pass reads from the scene
+void xvg_command_custom_pass_gated(
+    XVGCommandList* xcl,
+    uint32_t        inputs_hash,
+    const int32_t   watch_rect[4],
+    void*           uptr,
+    XVGCustomFunc   func,
+    const char*     label);
+// Opens the gate this frame, eg. for gated work whose inputs the CPU can't hash
+void xvg_command_list_gate_open(XVGCommandList* xcl);
+// Forces a device px rect of the scene (x0, y0, x1, y1, half-open) dirty this frame only if the gate is open
+void xvg_command_list_gate_force_dirty(XVGCommandList* xcl, const int32_t rect[4]);
+// Registers indirect dispatch args (x, y, z workgroups) that come out as given when the gate is open and 0 when it's
+// closed. Call while recording. Returns the byte offset for sg_dispatch_indirect(xvg_command_list_gate_buffer(xcl),
+// offset), valid at replay of this frame. Returns -1 when out of XVG_GATE_ARGS_CAPACITY (asserts): skip the dispatch
+int xvg_command_list_gate_args(XVGCommandList* xcl, int x, int y, int z);
+// The gate buffer (storage and indirect usage), id 0 without compute. uint32_t words: 0 the gate (nonzero open),
+// 1-3 the capture paints' args, 4 + 3i the gated args i. Valid at replay, once the frame's binning has run (or on raster
+// frames, from the start of xvg_command_list_end_frame())
+static sg_buffer xvg_command_list_gate_buffer(const XVGCommandList* xcl) { return xcl->paint.gate_sbo; }
+// Storage buffer view of the gate buffer, for shaders that read the gate word (word 0)
+static sg_view xvg_command_list_gate_view(const XVGCommandList* xcl) { return xcl->paint.gate_sbv; }
+// Debug overlay of the compute painter, recorded as a custom command. Record it in the pass that presents the scene
+// stretched over its whole viewport, after the scene is drawn. flash tints each tile painted this frame, in a hue that
+// changes every frame. counter_x >= 0 draws "painted/total" tiles at that device px of the scene, read on the GPU
+// from the binning buffers, so nothing comes back to the CPU. Draws nothing on frames drawn on the raster pipelines
+void xvg_command_paint_overlay(XVGCommandList* xcl, bool flash, int counter_x, int counter_y);
 
 // Texture generations. Some textures change their pixels while keeping the same id (glyph atlases, render targets), so
 // anything hashing a texture's id should hash its generation too. Keyed by the sokol slot index of the texture view
@@ -860,13 +1099,78 @@ void xvg_command_begin_pass(XVGCommandList* xcl, const sg_pass* pass, float widt
     cmd->beginPass.pass_idx = idx;
     cmd->beginPass.width    = width;
     cmd->beginPass.height   = height;
+    xcl->frame.pass_begin_idx = idx != 0 ? (int)(cmd - xcl->commands) : 0;
 }
 
-void xvg_command_end_pass(XVGCommandList* xcl, const char* label)
+bool xvg_command_end_pass(XVGCommandList* xcl, const char* label)
 {
     xvg_command_batch_draw(xcl, XVG_LABEL("xvg_command_end_pass()"));
 
-    _xvg_get_command(xcl, XVG_CMD_END_PASS, label);
+    XVGCommand* end_cmd   = _xvg_get_command(xcl, XVG_CMD_END_PASS, label);
+    const int   begin_idx = xcl->frame.pass_begin_idx;
+    xcl->frame.pass_begin_idx = 0;
+    if (begin_idx <= 0 || end_cmd == xcl->commands)
+        return true; // Out of commands or passes: nothing to key it by
+
+    // Offscreen pass reuse (plan §7). The hash covers the target and the inputs_hash of each custom draw. Shapes, text,
+    // plain custom commands and custom passes aren't hashed, so a pass with any of them always runs. So does a pass on
+    // the swapchain, one that loads its target (it adds to what another pass drew), and any pass while an invalidate
+    // is pending
+    XVG*                 xvg      = xcl->xvg;
+    XVGCommandBeginPass* p        = &xcl->commands[begin_idx].beginPass;
+    const sg_pass*       pass     = &xcl->passes[p->pass_idx];
+    const sg_view        target   = pass->attachments.colors[0];
+    const uint32_t       slot     = xvg_texture_slot(target);
+    bool                 can_skip = target.id != 0 && slot < XVG_TEXTURE_GENERATIONS_CAPACITY && !xvg->invalidate_pending;
+    for (int i = 0; i < SG_MAX_COLOR_ATTACHMENTS; i++)
+        can_skip = can_skip && pass->action.colors[i].load_action != SG_LOADACTION_LOAD;
+    can_skip = can_skip && pass->action.depth.load_action != SG_LOADACTION_LOAD;
+    can_skip = can_skip && pass->action.stencil.load_action != SG_LOADACTION_LOAD;
+
+    uint32_t hash = XVG_HASH_SEED;
+    hash          = xvg_hash_words(hash, &pass->attachments, sizeof(pass->attachments));
+    hash          = xvg_hash_words(hash, &pass->action, sizeof(pass->action));
+    hash          = xvg_hash_words(hash, &p->width, sizeof(p->width));
+    hash          = xvg_hash_words(hash, &p->height, sizeof(p->height));
+    {
+        const int end_idx        = (int)(end_cmd - xcl->commands);
+        int       cmd_idx        = xcl->commands[begin_idx].next_idx;
+        int       inf_protection = 0;
+        int       num_custom     = 0;
+        while (can_skip && cmd_idx != end_idx)
+        {
+            if (cmd_idx <= 0 || cmd_idx >= XVG_ARRLEN(xcl->commands) || inf_protection++ >= XVG_ARRLEN(xcl->commands))
+            {
+                can_skip = false; // The list was reordered under the pass
+                break;
+            }
+            const XVGCommand* cmd = xcl->commands + cmd_idx;
+            if (cmd->type == XVG_CMD_SET_SCISSOR)
+                hash = xvg_hash_words(hash, &cmd->scissor, sizeof(cmd->scissor));
+            else if (cmd->type == XVG_CMD_CUSTOM && cmd->custom.tracked)
+            {
+                hash = xvg_hash_words(hash, &cmd->custom.inputs_hash, sizeof(cmd->custom.inputs_hash));
+                num_custom++;
+            }
+            else if (cmd->type != XVG_CMD_NONE)
+                can_skip = false; // Shapes, text, untracked custom commands, custom passes, nested passes
+            cmd_idx = cmd->next_idx;
+        }
+        // An empty pass only clears, which costs next to nothing, and its target may be written outside xvg passes
+        // (eg. by a custom pass), which no hash here would see
+        can_skip = can_skip && num_custom > 0;
+    }
+    if (hash == 0)
+        hash = 1; // 0 means "always runs"
+
+    if (slot < XVG_TEXTURE_GENERATIONS_CAPACITY)
+    {
+        const bool skip         = can_skip && xvg->pass_hashes[slot] == hash;
+        xvg->pass_hashes[slot]  = can_skip ? hash : 0;
+        p->skip                 = skip;
+        return !skip;
+    }
+    return true;
 }
 
 void xvg_command_set_scissor(XVGCommandList* xcl, int x, int y, int w, int h, const char* label)
@@ -953,6 +1257,41 @@ void xvg_command_custom_pass(
     custom->inputs_hash = inputs_hash;
     custom->uptr        = uptr;
     custom->func        = func;
+    custom->gated       = false;
+}
+
+void xvg_command_custom_pass_gated(
+    XVGCommandList* xcl,
+    uint32_t        inputs_hash,
+    const int32_t   watch_rect[4],
+    void*           uptr,
+    XVGCustomFunc   func,
+    const char*     label)
+{
+    xvg_command_custom_pass(xcl, inputs_hash, uptr, func, label);
+    XVGCommand* cmd       = &xcl->commands[xcl->frame.last_command_idx];
+    XVG_ASSERT(cmd->type == XVG_CMD_CUSTOM_PASS);
+    cmd->custom_pass.gated = true;
+
+    const unsigned n = xcl->frame.num_gated;
+    XVG_ASSERT(n < XVG_GATE_CAPACITY);
+    if (n < XVG_GATE_CAPACITY)
+    {
+        xcl->frame.gated_hashes[n] = inputs_hash;
+        memcpy(xcl->frame.watch_rects[n], watch_rect, sizeof(xcl->frame.watch_rects[n]));
+        xcl->frame.num_gated = n + 1;
+    }
+    else
+    {
+        // Out of watch rects: the last one grows to cover everything, and the gate stays open
+        fprintf(stderr, "[xvg] more than %d gated passes, opening the gate\n", XVG_GATE_CAPACITY);
+        int32_t* r = xcl->frame.watch_rects[XVG_GATE_CAPACITY - 1];
+        r[0]       = INT32_MIN;
+        r[1]       = INT32_MIN;
+        r[2]       = INT32_MAX;
+        r[3]       = INT32_MAX;
+        xcl->frame.gate_open = true;
+    }
 }
 
 struct XVGCommandListRange xvg_command_list_pop_begin(XVGCommandList* xcl)
@@ -2911,6 +3250,54 @@ void xvg_init(XVG* xcl, XVGTextRasterType _text_raster_type)
         });
         XVG_ASSERT(xcl->pip_text_lcd.id);
     }
+
+    if (features.compute)
+    {
+        xcl->pip_bin_clear = sg_make_pipeline(&(sg_pipeline_desc){
+            .compute = true,
+            .shader  = sg_make_shader(_xvg_bin_clear_shader_desc(sg_query_backend())),
+            .label   = XVG_LABEL("xcl-bin-clear"),
+        });
+        xcl->pip_bin_items = sg_make_pipeline(&(sg_pipeline_desc){
+            .compute = true,
+            .shader  = sg_make_shader(_xvg_bin_items_shader_desc(sg_query_backend())),
+            .label   = XVG_LABEL("xcl-bin-items"),
+        });
+        xcl->pip_bin_tiles = sg_make_pipeline(&(sg_pipeline_desc){
+            .compute = true,
+            .shader  = sg_make_shader(_xvg_bin_tiles_shader_desc(sg_query_backend())),
+            .label   = XVG_LABEL("xcl-bin-tiles"),
+        });
+        xcl->pip_bin_mark = sg_make_pipeline(&(sg_pipeline_desc){
+            .compute = true,
+            .shader  = sg_make_shader(_xvg_bin_mark_shader_desc(sg_query_backend())),
+            .label   = XVG_LABEL("xcl-bin-mark"),
+        });
+        xcl->pip_bin_args = sg_make_pipeline(&(sg_pipeline_desc){
+            .compute = true,
+            .shader  = sg_make_shader(_xvg_bin_args_shader_desc(sg_query_backend())),
+            .label   = XVG_LABEL("xcl-bin-args"),
+        });
+        xcl->pip_gate_args = sg_make_pipeline(&(sg_pipeline_desc){
+            .compute = true,
+            .shader  = sg_make_shader(_xvg_gate_args_shader_desc(sg_query_backend())),
+            .label   = XVG_LABEL("xcl-gate-args"),
+        });
+        xcl->pip_paint = sg_make_pipeline(&(sg_pipeline_desc){
+            .compute = true,
+            .shader  = sg_make_shader(_xvg_paint_shader_desc(sg_query_backend())),
+            .label   = XVG_LABEL("xcl-paint"),
+        });
+        xcl->pip_paint_overlay = sg_make_pipeline(&(sg_pipeline_desc){
+            .shader         = sg_make_shader(_xvg_paint_overlay_shader_desc(sg_query_backend())),
+            .primitive_type = SG_PRIMITIVETYPE_TRIANGLE_STRIP,
+            .colors[0]      = BLEND_DEFAULT,
+            .label          = XVG_LABEL("xcl-paint-overlay"),
+        });
+        XVG_ASSERT(
+            xcl->pip_bin_clear.id && xcl->pip_bin_items.id && xcl->pip_bin_tiles.id && xcl->pip_bin_mark.id &&
+            xcl->pip_bin_args.id && xcl->pip_gate_args.id && xcl->pip_paint.id && xcl->pip_paint_overlay.id);
+    }
 }
 
 void xvg_set_text_raster_type(XVG* xvg, XVGTextRasterType _text_raster_type)
@@ -3008,6 +3395,21 @@ XVGCommandList* xvg_command_list_create(XVG* xvg)
     });
     XVG_ASSERT(xcl->text_sbv.id);
 
+    // Gate buffer, layout: see xvg_bin_common in xvg_shaders.glsl. Written only on the GPU
+    if (xvg->pip_gate_args.id)
+    {
+        xcl->paint.gate_sbo = sg_make_buffer(&(sg_buffer_desc){
+            .usage = {.storage_buffer = true, .indirect_buffer = true},
+            .size  = sizeof(uint32_t) * (4 + 3 * XVG_GATE_ARGS_CAPACITY),
+            .label = XVG_LABEL("xcl-gate"),
+        });
+        xcl->paint.gate_sbv = sg_make_view(&(sg_view_desc){
+            .storage_buffer = xcl->paint.gate_sbo,
+            .label          = XVG_LABEL("xcl-gate"),
+        });
+        XVG_ASSERT(xcl->paint.gate_sbo.id && xcl->paint.gate_sbv.id);
+    }
+
     return xcl;
 }
 
@@ -3085,9 +3487,895 @@ void xvg_end_frame(XVG* xcl)
     }
 }
 
+void xvg_command_list_build_paint(XVGCommandList* xcl, sg_view scene, sg_view scene_storage)
+{
+    xvg_command_batch_draw(xcl, XVG_LABEL("xvg_command_list_build_paint"));
+    XVG* xvg = xcl->xvg;
+
+    xcl->paint.num_draws    = 0;
+    xcl->paint.num_clips    = 0;
+    xcl->paint.num_items    = 0;
+    xcl->paint.num_effects  = 0;
+    xcl->paint.raster_only  = false;
+
+    {
+        sg_image      img         = sg_query_view_desc(scene).color_attachment.image;
+        sg_image_desc img_desc    = sg_query_image_desc(img);
+        xcl->paint.target_size[0] = img_desc.width;
+        xcl->paint.target_size[1] = img_desc.height;
+    }
+    const float text_scale = (float)xvg_text_scale(xvg);
+
+    // Texture table and bindings: fixed entries now, other textures as draws use them
+    memset(xcl->paint.textures, 0, sizeof(xcl->paint.textures));
+    memset(&xcl->paint.bindings, 0, sizeof(xcl->paint.bindings));
+    if (xvg->paint_enabled)
+    {
+        xcl->paint.textures[0].width  = 1;
+        xcl->paint.textures[0].height = 1;
+        // Unused table slots still need a valid view
+        for (int e = 1; e < XVG_PAINT_TEXTURES_LEN; e++)
+            xcl->paint.bindings.views[XVG_PAINT_VIEW_OF_ENTRY + e] = xvg->fallback_img_view;
+        for (int a = 0; a < XVG_ARRLEN(xvg->atlases); a++)
+        {
+            sg_view view = xvg->atlases[a].img_view;
+            if (view.id == 0)
+                view = xvg->fallback_img_view;
+            sg_image         img  = sg_query_view_desc(view).texture.image;
+            sg_image_desc    desc = sg_query_image_desc(img);
+            const int        e    = XVG_PAINT_TEXTURES_ATLAS_0 + 1 + a;
+            XVGPaintTexture* pt   = &xcl->paint.textures[e];
+            pt->width             = desc.width;
+            pt->height            = desc.height;
+            pt->view_id           = view.id;
+            pt->generation        = xvg_texture_generation(xvg, view);
+            xcl->paint.bindings.views[XVG_PAINT_VIEW_OF_ENTRY + e] = view;
+        }
+        xcl->paint.bindings.samplers[XVG_PAINT_SMP_LINEAR]  = xvg->smp_linear;
+        xcl->paint.bindings.samplers[XVG_PAINT_SMP_NEAREST] = xvg->smp_nearest_neighbour;
+        xcl->paint.bindings.views[VIEW_cs_xvg_paint_scene]  = scene_storage;
+    }
+
+    bool     in_scene       = false;
+    float    pass_width     = 1;
+    float    pass_height    = 1;
+    uint32_t clip_idx       = 0;
+    uint32_t num_items      = 0;
+    uint32_t num_textures   = 0; // texture table entries 1-14 in use
+    uint32_t effects_entry  = 0; // texture table entry of the effects texture; 0 until an effect uses it
+    int32_t  effects_x      = 0; // shelf packing cursor of the effects texture
+    int32_t  effects_y      = 0;
+    int32_t  effects_row_h  = 0;
+    int      cmd_idx        = xcl->frame.first_command_idx;
+    int      inf_protection = 0;
+    while (cmd_idx > 0 && cmd_idx < XVG_ARRLEN(xcl->commands) && inf_protection++ < XVG_ARRLEN(xcl->commands))
+    {
+        XVGCommand* cmd = xcl->commands + cmd_idx;
+        switch (cmd->type)
+        {
+        case XVG_CMD_NONE:
+            break;
+        case XVG_CMD_BEGIN_PASS:
+        {
+            XVGCommandBeginPass* p = &cmd->beginPass;
+            XVG_ASSERT(p->pass_idx > 0 && p->pass_idx < XVG_ARRLEN(xcl->passes));
+            in_scene   = xcl->passes[p->pass_idx].attachments.colors[0].id == scene.id;
+            pass_width  = p->width;
+            pass_height = p->height;
+            if (in_scene)
+            {
+                // Sokol resets the scissor at every pass
+                XVG_ASSERT(xcl->paint.num_clips < XVG_PAINT_CLIPS_CAPACITY);
+                if (xcl->paint.num_clips < XVG_PAINT_CLIPS_CAPACITY)
+                {
+                    clip_idx   = xcl->paint.num_clips++;
+                    int32_t* c = xcl->paint.clips[clip_idx];
+                    c[0]       = 0;
+                    c[1]       = 0;
+                    c[2]       = xcl->paint.target_size[0];
+                    c[3]       = xcl->paint.target_size[1];
+                }
+            }
+            break;
+        }
+        case XVG_CMD_END_PASS:
+            cmd->endPass.paint_cutoff = num_items;
+            in_scene                  = false;
+            break;
+        case XVG_CMD_SET_SCISSOR:
+        {
+            if (!in_scene)
+                break;
+            XVGCommandSetScissor* s = &cmd->scissor;
+            XVG_ASSERT(xcl->paint.num_clips < XVG_PAINT_CLIPS_CAPACITY);
+            if (xcl->paint.num_clips < XVG_PAINT_CLIPS_CAPACITY)
+            {
+                clip_idx   = xcl->paint.num_clips++;
+                int32_t* c = xcl->paint.clips[clip_idx];
+                c[0]       = s->x;
+                c[1]       = s->y;
+                c[2]       = s->x + s->w;
+                c[3]       = s->y + s->h;
+            }
+            break;
+        }
+        case XVG_CMD_CUSTOM:
+            if (in_scene && !cmd->custom.tracked)
+                xcl->paint.raster_only = true;
+            if (in_scene && cmd->custom.tracked && xvg->paint_enabled)
+            {
+                // Effect (plan §6): bounds rounded outward to device px, ∩ clip ∩ target. Clipped away: nothing to draw
+                const XVGCommandCustom* custom = &cmd->custom;
+                const float             sx     = xcl->paint.target_size[0] / pass_width;
+                const float             sy     = xcl->paint.target_size[1] / pass_height;
+                const int32_t*          c      = xcl->paint.clips[clip_idx];
+                int32_t                 dst[4] = {
+                    (int32_t)floorf(custom->bounds.x * sx),
+                    (int32_t)floorf(custom->bounds.y * sy),
+                    (int32_t)ceilf((custom->bounds.x + custom->bounds.w) * sx),
+                    (int32_t)ceilf((custom->bounds.y + custom->bounds.h) * sy),
+                };
+                dst[0] = xm_maxi(dst[0], xm_maxi(c[0], 0));
+                dst[1] = xm_maxi(dst[1], xm_maxi(c[1], 0));
+                dst[2] = xm_mini(dst[2], xm_mini(c[2], xcl->paint.target_size[0]));
+                dst[3] = xm_mini(dst[3], xm_mini(c[3], xcl->paint.target_size[1]));
+                if (dst[0] >= dst[2] || dst[1] >= dst[3])
+                    break;
+
+                XVG_ASSERT(xcl->paint.num_effects < XVG_PAINT_EFFECTS_CAPACITY); // Raise XVG_PAINT_EFFECTS_CAPACITY
+                XVG_ASSERT(xcl->paint.num_draws < XVG_PAINT_DRAWS_CAPACITY);
+                if (xcl->paint.num_effects >= XVG_PAINT_EFFECTS_CAPACITY || xcl->paint.num_draws >= XVG_PAINT_DRAWS_CAPACITY)
+                {
+                    xcl->paint.raster_only = true;
+                    break;
+                }
+
+                // Shelf pack, rows as wide as the target, with a one-tile gutter right of and below each region
+                const int32_t w = dst[2] - dst[0];
+                const int32_t h = dst[3] - dst[1];
+                if (effects_x > 0 && effects_x + w > xcl->paint.target_size[0])
+                {
+                    effects_y     += effects_row_h + 16;
+                    effects_x      = 0;
+                    effects_row_h  = 0;
+                }
+
+                // The effects texture takes a table entry on first use. Its view and size are filled in below, once
+                // the texture fits every region
+                if (effects_entry == 0)
+                {
+                    XVG_ASSERT(num_textures < XVG_PAINT_TEXTURES_OTHER); // Raise the painter's texture slots
+                    if (num_textures >= XVG_PAINT_TEXTURES_OTHER)
+                    {
+                        if (!xcl->paint.raster_only)
+                            fprintf(stderr, "[xvg] painter texture table full, drawing the frame raster\n");
+                        xcl->paint.raster_only = true;
+                        break;
+                    }
+                    effects_entry = ++num_textures;
+                }
+
+                XVGPaintEffect* fx = &xcl->paint.effects[xcl->paint.num_effects++];
+                memset(fx, 0, sizeof(*fx));
+                fx->cmd_idx     = cmd_idx;
+                fx->inputs_hash = custom->inputs_hash;
+                fx->src[0]      = effects_x;
+                fx->src[1]      = effects_y;
+                memcpy(fx->dst, dst, sizeof(dst));
+                effects_x     += w + 16;
+                effects_row_h  = xm_maxi(effects_row_h, h);
+
+                XVGPaintDraw* pd = &xcl->paint.draws[xcl->paint.num_draws++];
+                memset(pd, 0, sizeof(*pd));
+                pd->item_start    = num_items;
+                pd->item_count    = 1;
+                pd->kind_flags    = XVG_PAINT_EFFECT | XVG_PAINT_FLAG_NEAREST;
+                pd->clip_idx      = clip_idx;
+                pd->tex_map       = effects_entry;
+                pd->scale[0]      = sx;
+                pd->scale[1]      = sy;
+                pd->effect_src[0] = fx->src[0];
+                pd->effect_src[1] = fx->src[1];
+                memcpy(pd->effect_dst, dst, sizeof(dst));
+                num_items++;
+            }
+            break;
+        case XVG_CMD_CUSTOM_PASS:
+            XVG_ASSERT(!in_scene);
+            break;
+        case XVG_CMD_DRAW:
+        {
+            if (!in_scene)
+                break;
+            XVGCommandDraw* draw = &cmd->draw;
+
+            uint32_t kind_flags = XVG_PAINT_SHAPE;
+            {
+                const uint32_t smp_id = draw->shape_sampler.id;
+                if (smp_id == xvg->smp_nearest_neighbour.id)
+                    kind_flags |= XVG_PAINT_FLAG_NEAREST;
+                else
+                    XVG_ASSERT(smp_id == 0 || smp_id == xvg->smp_linear.id);
+            }
+
+            const int shape_start = xm_mini(draw->shape_buffer_start, XVG_ARRLEN(xcl->shapes));
+            const int shape_end   = xm_mini(draw->shape_buffer_end, XVG_ARRLEN(xcl->shapes));
+            const int text_start  = xm_mini(draw->text_buffer_start, XVG_ARRLEN(xcl->text));
+            const int text_end    = xm_mini(draw->text_buffer_end, XVG_ARRLEN(xcl->text));
+
+            const float shape_scale[2] = {
+                xcl->paint.target_size[0] / pass_width,
+                xcl->paint.target_size[1] / pass_height,
+            };
+            const int runs[2][3] = {
+                {XVG_PAINT_SHAPE, shape_start, shape_end},
+                {XVG_PAINT_GLYPH, text_start, text_end},
+            };
+            for (int r = 0; r < 2; r++)
+            {
+                const int count = runs[r][2] - runs[r][1];
+                XVG_ASSERT(count >= 0);
+                if (count <= 0)
+                    continue;
+                XVG_ASSERT(xcl->paint.num_draws < XVG_PAINT_DRAWS_CAPACITY);
+                if (xcl->paint.num_draws >= XVG_PAINT_DRAWS_CAPACITY)
+                    break;
+
+                XVGPaintDraw* pd = &xcl->paint.draws[xcl->paint.num_draws++];
+                memset(pd, 0, sizeof(*pd));
+                pd->item_start  = num_items;
+                pd->item_count  = count;
+                pd->kind_flags  = runs[r][0] == XVG_PAINT_SHAPE ? kind_flags : XVG_PAINT_GLYPH;
+                pd->first_index = runs[r][1];
+                pd->clip_idx    = clip_idx;
+                pd->scale[0]    = shape_scale[0];
+                pd->scale[1]    = shape_scale[1];
+                if (runs[r][0] == XVG_PAINT_SHAPE && xvg->paint_enabled)
+                {
+                    // Map the draw's tex_idx 1-4 to texture table entries, adding textures in first-use order
+                    for (int t = 0; t < XVG_ARRLEN(draw->shape_texture); t++)
+                    {
+                        const sg_view view = draw->shape_texture[t];
+                        if (view.id == 0)
+                            continue; // tex_idx unused by this draw. Byte stays 0, the no-texture entry
+                        uint32_t entry = 0;
+                        for (uint32_t e = 1; e <= num_textures; e++)
+                        {
+                            if (xcl->paint.textures[e].view_id == view.id)
+                            {
+                                entry = e;
+                                break;
+                            }
+                        }
+                        if (entry == 0)
+                        {
+                            XVG_ASSERT(num_textures < XVG_PAINT_TEXTURES_OTHER); // Raise the painter's texture slots
+                            if (num_textures >= XVG_PAINT_TEXTURES_OTHER)
+                            {
+                                if (!xcl->paint.raster_only)
+                                    fprintf(stderr, "[xvg] painter texture table full, drawing the frame raster\n");
+                                xcl->paint.raster_only = true;
+                                continue;
+                            }
+                            entry              = ++num_textures;
+                            sg_image      img  = sg_query_view_desc(view).texture.image;
+                            sg_image_desc desc = sg_query_image_desc(img);
+                            XVGPaintTexture* pt = &xcl->paint.textures[entry];
+                            pt->width           = desc.width;
+                            pt->height          = desc.height;
+                            pt->view_id         = view.id;
+                            pt->generation      = xvg_texture_generation(xvg, view);
+                            xcl->paint.bindings.views[XVG_PAINT_VIEW_OF_ENTRY + entry] = view;
+                        }
+                        pd->tex_map |= entry << (8 * t);
+                    }
+                }
+                if (runs[r][0] == XVG_PAINT_GLYPH)
+                {
+                    pd->scale[0] /= text_scale;
+                    pd->scale[1] /= text_scale;
+                }
+                num_items += count;
+            }
+            break;
+        }
+        default:
+            XVG_ASSERT(false && "Unknown command type");
+            xcl->paint.raster_only = true;
+            break;
+        }
+        cmd_idx = cmd->next_idx;
+    }
+
+    // Item indices are stored as uint16_t in the tile lists
+    XVG_ASSERT(num_items < 0xffff);
+    if (num_items >= 0xffff)
+        xcl->paint.raster_only = true;
+    xcl->paint.num_items = num_items;
+
+    if (!xvg->paint_enabled || xvg->pip_paint.id == 0 || scene_storage.id == 0)
+        xcl->paint.raster_only = true;
+
+    // Effects texture: as wide as the scene, regrown to fit every region. A new texture holds no effects
+    if (!xcl->paint.raster_only && xcl->paint.num_effects > 0)
+    {
+        const int32_t need_h = effects_y + effects_row_h;
+        sg_image_desc old    = sg_query_image_desc(xcl->paint.effects_img);
+        if (xcl->paint.effects_img.id == 0 || old.width != xcl->paint.target_size[0] || old.height < need_h)
+        {
+            if (xcl->paint.effects_img.id)
+            {
+                sg_destroy_view(xcl->paint.effects_att);
+                sg_destroy_view(xcl->paint.effects_tex);
+                sg_destroy_image(xcl->paint.effects_img);
+            }
+            const sg_image       scene_img = sg_query_view_desc(scene).color_attachment.image;
+            const sg_pixel_format format    = sg_query_image_desc(scene_img).pixel_format;
+            const int32_t        height    = xm_maxi(need_h, xcl->paint.target_size[1]);
+            xcl->paint.effects_img         = sg_make_image(&(sg_image_desc){
+                        .usage.color_attachment = true,
+                        .width                  = xcl->paint.target_size[0],
+                        .height                 = height,
+                        .pixel_format           = format,
+                        .sample_count           = 1,
+                        .label                  = XVG_LABEL("xvg-effects"),
+            });
+            xcl->paint.effects_att = sg_make_view(&(sg_view_desc){.color_attachment.image = xcl->paint.effects_img});
+            xcl->paint.effects_tex = sg_make_view(&(sg_view_desc){.texture.image = xcl->paint.effects_img});
+            xcl->paint.num_effects_prev = 0;
+
+            if (xvg->pip_effect_clear.id == 0)
+            {
+                xvg->pip_effect_clear = sg_make_pipeline(&(sg_pipeline_desc){
+                    .shader              = sg_make_shader(_xvg_clear_shader_desc(sg_query_backend())),
+                    .colors[0]           = {.pixel_format = format, .write_mask = SG_COLORMASK_RGBA},
+                    .depth.pixel_format  = SG_PIXELFORMAT_NONE,
+                    .sample_count        = 1,
+                    .label               = XVG_LABEL("xvg-effect-clear"),
+                });
+            }
+        }
+
+        // Skip each effect whose hash and region match what the texture holds. Any render is a write to the texture
+        bool any_render = false;
+        for (unsigned i = 0; i < xcl->paint.num_effects; i++)
+        {
+            XVGPaintEffect* fx = &xcl->paint.effects[i];
+            fx->render         = true;
+            if (i < xcl->paint.num_effects_prev)
+            {
+                const XVGPaintEffect* prev = &xcl->paint.effects_prev[i];
+                const bool            same = prev->inputs_hash == fx->inputs_hash &&
+                                  memcmp(prev->src, fx->src, sizeof(fx->src)) == 0 &&
+                                  memcmp(prev->dst, fx->dst, sizeof(fx->dst)) == 0;
+                fx->render = !same;
+            }
+            any_render = any_render || fx->render;
+        }
+        if (any_render)
+            xvg_texture_bump(xvg, xcl->paint.effects_tex);
+        memcpy(xcl->paint.effects_prev, xcl->paint.effects, sizeof(xcl->paint.effects[0]) * xcl->paint.num_effects);
+        xcl->paint.num_effects_prev = xcl->paint.num_effects;
+
+        sg_image_desc    desc = sg_query_image_desc(xcl->paint.effects_img);
+        XVGPaintTexture* pt   = &xcl->paint.textures[effects_entry];
+        pt->width             = desc.width;
+        pt->height            = desc.height;
+        pt->view_id           = xcl->paint.effects_tex.id;
+        pt->generation        = xvg_texture_generation(xvg, xcl->paint.effects_tex);
+        xcl->paint.bindings.views[XVG_PAINT_VIEW_OF_ENTRY + effects_entry] = xcl->paint.effects_tex;
+    }
+    // Effects not rendered this frame leave the texture's regions unknown
+    if (xcl->paint.raster_only)
+        xcl->paint.num_effects_prev = 0;
+}
+
+// (Re)creates a storage buffer and its view when it's smaller than size bytes
+static void _xvg_paint_grow_sbo(sg_buffer* buf, sg_view* view, size_t size, bool transient, const char* label)
+{
+    if (buf->id && sg_query_buffer_size(*buf) >= size)
+        return;
+    if (buf->id)
+    {
+        sg_destroy_view(*view);
+        sg_destroy_buffer(*buf);
+    }
+    *buf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = {.storage_buffer = true, .write_transient = transient},
+        .size  = size,
+        .label = label,
+    });
+    *view = sg_make_view(&(sg_view_desc){.storage_buffer = *buf, .label = label});
+    XVG_ASSERT(buf->id && view->id);
+}
+
+void xvg_command_list_bin_paint(XVGCommandList* xcl)
+{
+    XVG* xvg = xcl->xvg;
+    XVG_ASSERT(xvg->pip_bin_items.id && xcl->paint.gate_sbv.id); // No compute: the frame must be drawn raster
+    if (xvg->pip_bin_items.id == 0 || xcl->paint.gate_sbv.id == 0)
+        return;
+
+    const unsigned num_items = xcl->paint.num_items;
+    const unsigned num_draws = xcl->paint.num_draws;
+    const int      width     = xcl->paint.target_size[0];
+    const int      height    = xcl->paint.target_size[1];
+    XVG_ASSERT(width > 0 && height > 0);
+    XVG_ASSERT(num_items < 0xffff); // uint16_t tile lists. xvg_command_list_build_paint() marks the frame raster
+
+    const int tiles_x          = (width + 15) / 16;
+    const int tiles_y          = (height + 15) / 16;
+    const int regions_x        = (width + 127) / 128;
+    const int regions_y        = (height + 127) / 128;
+    const int words_per_region = (int)((num_items + 31) / 32);
+    const int num_words        = regions_x * regions_y * words_per_region;
+    const int num_tiles        = tiles_x * tiles_y;
+    // sg_dispatch takes at most 65535 groups per dimension
+    XVG_ASSERT(tiles_x < 65536 && tiles_y < 65536 && (num_words + 63) / 64 < 65536 && (num_tiles + 63) / 64 < 65536);
+
+    // Buffers. Zero-sized ones get one element so there's always something to bind
+    {
+        _xvg_paint_grow_sbo(
+            &xcl->paint.draws_sbo,
+            &xcl->paint.draws_sbv,
+            sizeof(xcl->paint.draws),
+            true,
+            XVG_LABEL("xcl-paint-draws"));
+        _xvg_paint_grow_sbo(
+            &xcl->paint.clips_sbo,
+            &xcl->paint.clips_sbv,
+            sizeof(xcl->paint.clips),
+            true,
+            XVG_LABEL("xcl-paint-clips"));
+        _xvg_paint_grow_sbo(
+            &xcl->paint.items_sbo,
+            &xcl->paint.items_sbv,
+            sizeof(XVGPaintItem) * xm_maxi(num_items, 1),
+            false,
+            XVG_LABEL("xcl-paint-items"));
+        _xvg_paint_grow_sbo(
+            &xcl->paint.coarse_sbo,
+            &xcl->paint.coarse_sbv,
+            sizeof(uint32_t) * xm_maxi(num_words, 1),
+            false,
+            XVG_LABEL("xcl-paint-coarse"));
+        _xvg_paint_grow_sbo(
+            &xcl->paint.item_hashes_sbo,
+            &xcl->paint.item_hashes_sbv,
+            sizeof(uint32_t) * xm_maxi(num_items, 1),
+            false,
+            XVG_LABEL("xcl-paint-item-hashes"));
+        _xvg_paint_grow_sbo(
+            &xcl->paint.tile_items_sbo,
+            &xcl->paint.tile_items_sbv,
+            sizeof(uint32_t) * 64 * tiles_x * tiles_y,
+            false,
+            XVG_LABEL("xcl-paint-tile-items"));
+        // Also the painter's indirect dispatch args. Layout: see xvg_bin_common in xvg_shaders.glsl. The tile hashes
+        // live here too, so a new buffer repaints every tile (hashed_size)
+        {
+            const size_t size = sizeof(uint32_t) * (5 + 4 * (size_t)num_tiles);
+            const size_t have = xcl->paint.tile_counts_sbo.id ? sg_query_buffer_size(xcl->paint.tile_counts_sbo) : 0;
+            if (have < size)
+            {
+                if (xcl->paint.tile_counts_sbo.id)
+                {
+                    sg_destroy_view(xcl->paint.tile_counts_sbv);
+                    sg_destroy_buffer(xcl->paint.tile_counts_sbo);
+                }
+                xcl->paint.tile_counts_sbo = sg_make_buffer(&(sg_buffer_desc){
+                    .usage = {.storage_buffer = true, .indirect_buffer = true},
+                    .size  = size,
+                    .label = XVG_LABEL("xcl-paint-tile-counts"),
+                });
+                xcl->paint.tile_counts_sbv = sg_make_view(&(sg_view_desc){
+                    .storage_buffer = xcl->paint.tile_counts_sbo,
+                    .label          = XVG_LABEL("xcl-paint-tile-counts"),
+                });
+                XVG_ASSERT(xcl->paint.tile_counts_sbo.id && xcl->paint.tile_counts_sbv.id);
+                xcl->paint.hashed_size[0] = 0;
+                xcl->paint.hashed_size[1] = 0;
+            }
+        }
+
+        // Transient buffers must be written every frame they're bound, even when empty
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data   = {.ptr = xcl->paint.draws, .size = sizeof(XVGPaintDraw) * xm_maxi(num_draws, 1)},
+            .dst.buffer = xcl->paint.draws_sbo,
+        });
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data   = {.ptr = xcl->paint.clips, .size = sizeof(xcl->paint.clips[0]) * xm_maxi(xcl->paint.num_clips, 1)},
+            .dst.buffer = xcl->paint.clips_sbo,
+        });
+
+        _xvg_paint_grow_sbo(
+            &xcl->paint.textures_sbo,
+            &xcl->paint.textures_sbv,
+            sizeof(xcl->paint.textures),
+            true,
+            XVG_LABEL("xcl-paint-textures"));
+        _xvg_paint_grow_sbo(
+            &xcl->paint.generations_sbo,
+            &xcl->paint.generations_sbv,
+            sizeof(xvg->texture_generations),
+            true,
+            XVG_LABEL("xcl-paint-generations"));
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data   = SG_RANGE(xcl->paint.textures),
+            .dst.buffer = xcl->paint.textures_sbo,
+        });
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data   = SG_RANGE(xvg->texture_generations),
+            .dst.buffer = xcl->paint.generations_sbo,
+        });
+    }
+
+    cs_xvg_bin_uniforms_t uniforms = {
+        .u_target_size      = {width, height},
+        .u_num_items        = (int)num_items,
+        .u_num_draws        = (int)num_draws,
+        .u_regions_x        = regions_x,
+        .u_words_per_region = words_per_region,
+        .u_tiles_x          = tiles_x,
+        .u_num_words        = num_words,
+        .u_num_line_segments = (int)xcl->frame.num_line_segments, // Uploaded and clamped by xvg_command_list_end_frame()
+        .u_num_generations   = XVG_TEXTURE_GENERATIONS_CAPACITY,
+    };
+
+    // Tile hash seed and compare inputs (plan §4 steps 3-4)
+    {
+        _Static_assert(
+            sizeof(uniforms.u_dirty_rects) == sizeof(xcl->frame.dirty_rects),
+            "XVG_PAINT_DIRTY_RECTS_CAPACITY must match u_dirty_rects in xvg_shaders.glsl");
+        // Frame-wide inputs no item hash covers. Changing them also invalidates; the seed is a second line of defence
+        const int32_t sizes[3] = {width, height, (int32_t)xvg->_text_raster_type};
+        uint32_t      seed     = xvg_hash_words(XVG_HASH_SEED, sizes, sizeof(sizes));
+        seed                   = xvg_hash_words(seed, &xvg->text_gamma_light, sizeof(xvg->text_gamma_light));
+        seed                   = xvg_hash_words(seed, &xvg->text_gamma_dark, sizeof(xvg->text_gamma_dark));
+        uniforms.u_frame_seed  = (int)seed;
+
+        // Stale hashes: a raster frame, resize or new tile_counts buffer since the last binning
+        const bool size_changed   = xcl->paint.hashed_size[0] != width || xcl->paint.hashed_size[1] != height;
+        uniforms.u_invalidate     = xvg->invalidate_pending || size_changed;
+        xcl->paint.hashed_size[0] = width;
+        xcl->paint.hashed_size[1] = height;
+
+        uniforms.u_num_dirty_rects = (int)xcl->frame.num_dirty_rects;
+        memcpy(uniforms.u_dirty_rects, xcl->frame.dirty_rects, sizeof(xcl->frame.dirty_rects));
+    }
+
+    // The gate (plan §7)
+    {
+        _Static_assert(sizeof(uniforms.u_watch_rects) == sizeof(xcl->frame.watch_rects), "XVG_GATE_CAPACITY");
+        _Static_assert(sizeof(uniforms.u_gate_rects) == sizeof(xcl->frame.gate_rects), "XVG_GATE_RECTS_CAPACITY");
+        _Static_assert(sizeof(uniforms.u_gate_args) == sizeof(xcl->frame.gate_args), "XVG_GATE_ARGS_CAPACITY");
+        uniforms.u_gate_open       = xcl->frame.gate_open;
+        uniforms.u_gate_all        = 0;
+        uniforms.u_num_watch_rects = (int)xcl->frame.num_gated;
+        uniforms.u_num_gate_rects  = (int)xcl->frame.num_gate_rects;
+        uniforms.u_num_gate_args   = (int)xcl->frame.num_gate_args;
+        memcpy(uniforms.u_watch_rects, xcl->frame.watch_rects, sizeof(xcl->frame.watch_rects));
+        memcpy(uniforms.u_gate_rects, xcl->frame.gate_rects, sizeof(xcl->frame.gate_rects));
+        memcpy(uniforms.u_gate_args, xcl->frame.gate_args, sizeof(xcl->frame.gate_args));
+    }
+
+    sg_begin_pass(&(sg_pass){.compute = true, .label = XVG_LABEL("xvg bin paint")});
+
+    // Clear the coarse bitsets, the overflow counter and the dirty tile count. Seed the gate with the CPU's open flag
+    {
+        sg_apply_pipeline(xvg->pip_bin_clear);
+        sg_bindings b                                 = {0};
+        b.views[VIEW_cs_xvg_bin_clear_coarse_buffer] = xcl->paint.coarse_sbv;
+        b.views[VIEW_cs_xvg_bin_clear_counts_buffer] = xcl->paint.tile_counts_sbv;
+        b.views[VIEW_cs_xvg_bin_clear_gate_buffer]   = xcl->paint.gate_sbv;
+        sg_apply_bindings(&b);
+        sg_apply_uniforms(UB_cs_xvg_bin_uniforms, &SG_RANGE(uniforms));
+        sg_dispatch(xm_maxi((num_words + 63) / 64, 1), 1, 1);
+    }
+
+    // Item pass and coarse binning, one thread per item
+    if (num_items > 0)
+    {
+        sg_apply_pipeline(xvg->pip_bin_items);
+        sg_bindings b                                = {0};
+        b.views[VIEW_cs_xvg_bin_items_shapes_buffer] = xcl->shapes_sbv;
+        b.views[VIEW_cs_xvg_bin_items_text_buffer]   = xcl->text_sbv;
+        b.views[VIEW_cs_xvg_bin_items_draws_buffer]  = xcl->paint.draws_sbv;
+        b.views[VIEW_cs_xvg_bin_items_clips_buffer]  = xcl->paint.clips_sbv;
+        b.views[VIEW_cs_xvg_bin_items_items_buffer]  = xcl->paint.items_sbv;
+        b.views[VIEW_cs_xvg_bin_items_coarse_buffer] = xcl->paint.coarse_sbv;
+        b.views[VIEW_cs_xvg_bin_items_lines_buffer]       = xcl->lines_sbv;
+        b.views[VIEW_cs_xvg_bin_items_textures_buffer]    = xcl->paint.textures_sbv;
+        b.views[VIEW_cs_xvg_bin_items_generations_buffer] = xcl->paint.generations_sbv;
+        b.views[VIEW_cs_xvg_bin_items_hashes_buffer]      = xcl->paint.item_hashes_sbv;
+        sg_apply_bindings(&b);
+        sg_apply_uniforms(UB_cs_xvg_bin_uniforms, &SG_RANGE(uniforms));
+        sg_dispatch((int)(num_items + 63) / 64, 1, 1);
+    }
+
+    // Fine binning, tile hash and compare of every tile: keeps each tile's changed flag and opens the gate
+    {
+        sg_apply_pipeline(xvg->pip_bin_tiles);
+        sg_bindings b                                     = {0};
+        b.views[VIEW_cs_xvg_bin_tiles_items_buffer]       = xcl->paint.items_sbv;
+        b.views[VIEW_cs_xvg_bin_tiles_coarse_buffer]      = xcl->paint.coarse_sbv;
+        b.views[VIEW_cs_xvg_bin_tiles_tile_items_buffer]  = xcl->paint.tile_items_sbv;
+        b.views[VIEW_cs_xvg_bin_tiles_tile_counts_buffer] = xcl->paint.tile_counts_sbv;
+        b.views[VIEW_cs_xvg_bin_tiles_hashes_buffer]      = xcl->paint.item_hashes_sbv;
+        b.views[VIEW_cs_xvg_bin_tiles_gate_buffer]        = xcl->paint.gate_sbv;
+        sg_apply_bindings(&b);
+        sg_apply_uniforms(UB_cs_xvg_bin_uniforms, &SG_RANGE(uniforms));
+        sg_dispatch(tiles_x, tiles_y, 1);
+    }
+
+    // Now the gate is decided: append the dirty tiles, forcing the gate rects only while it's open
+    {
+        sg_apply_pipeline(xvg->pip_bin_mark);
+        sg_bindings b                               = {0};
+        b.views[VIEW_cs_xvg_bin_mark_counts_buffer] = xcl->paint.tile_counts_sbv;
+        b.views[VIEW_cs_xvg_bin_mark_gate_buffer]   = xcl->paint.gate_sbv;
+        sg_apply_bindings(&b);
+        sg_apply_uniforms(UB_cs_xvg_bin_uniforms, &SG_RANGE(uniforms));
+        sg_dispatch((num_tiles + 63) / 64, 1, 1);
+    }
+
+    // The painter's dispatch args from the dirty tile count, and the capture paints' args masked by the gate
+    {
+        sg_apply_pipeline(xvg->pip_bin_args);
+        sg_bindings b                               = {0};
+        b.views[VIEW_cs_xvg_bin_args_counts_buffer] = xcl->paint.tile_counts_sbv;
+        b.views[VIEW_cs_xvg_bin_args_gate_buffer]   = xcl->paint.gate_sbv;
+        sg_apply_bindings(&b);
+        sg_apply_uniforms(UB_cs_xvg_bin_uniforms, &SG_RANGE(uniforms));
+        sg_dispatch(1, 1, 1);
+    }
+
+    // The final gate word and the gated args of xvg_command_list_gate_args()
+    {
+        sg_apply_pipeline(xvg->pip_gate_args);
+        sg_bindings b                              = {0};
+        b.views[VIEW_cs_xvg_gate_args_gate_buffer] = xcl->paint.gate_sbv;
+        sg_apply_bindings(&b);
+        sg_apply_uniforms(UB_cs_xvg_bin_uniforms, &SG_RANGE(uniforms));
+        sg_dispatch(1, 1, 1);
+    }
+
+    sg_end_pass();
+}
+
+static void _xvg_paint_overlay_draw(void* uptr)
+{
+    XVGCommandList* xcl = (XVGCommandList*)uptr;
+    XVG*            xvg = xcl->xvg;
+    if (xcl->paint.raster_only || xvg->pip_paint_overlay.id == 0 || xcl->paint.tile_counts_sbv.id == 0)
+        return;
+
+    const int tiles_x = (xcl->paint.target_size[0] + 15) / 16;
+    const int tiles_y = (xcl->paint.target_size[1] + 15) / 16;
+    xcl->paint.overlay_frame++;
+
+    // 1 + overlay_frame % 6 keeps u_flash nonzero
+    const vs_xvg_paint_overlay_uniforms_t uniforms = {
+        .u_target_size = {xcl->paint.target_size[0], xcl->paint.target_size[1]},
+        .u_tiles_x     = tiles_x,
+        .u_flash       = xcl->paint.overlay_flash ? (int)(1 + xcl->paint.overlay_frame % 6) : 0,
+        .u_counter_pos = {xcl->paint.overlay_counter[0], xcl->paint.overlay_counter[1]},
+    };
+
+    sg_apply_pipeline(xvg->pip_paint_overlay);
+    sg_apply_bindings(&(sg_bindings){.views[VIEW_vs_xvg_paint_overlay_counts] = xcl->paint.tile_counts_sbv});
+    sg_apply_uniforms(UB_vs_xvg_paint_overlay_uniforms, &SG_RANGE(uniforms));
+    // One instance per tile, then the counter
+    sg_draw(0, 4, tiles_x * tiles_y + 1);
+}
+
+void xvg_command_paint_overlay(XVGCommandList* xcl, bool flash, int counter_x, int counter_y)
+{
+    xcl->paint.overlay_flash      = flash;
+    xcl->paint.overlay_counter[0] = counter_x;
+    xcl->paint.overlay_counter[1] = counter_y;
+    xvg_command_custom(xcl, xcl, _xvg_paint_overlay_draw, XVG_LABEL("xvg paint overlay"));
+}
+
+void xvg_command_list_force_dirty(XVGCommandList* xcl, const int32_t rect[4])
+{
+    const unsigned n = xcl->frame.num_dirty_rects;
+    XVG_ASSERT(n < XVG_PAINT_DIRTY_RECTS_CAPACITY);
+    if (n < XVG_PAINT_DIRTY_RECTS_CAPACITY)
+    {
+        memcpy(xcl->frame.dirty_rects[n], rect, sizeof(xcl->frame.dirty_rects[n]));
+        xcl->frame.num_dirty_rects = n + 1;
+    }
+    else
+    {
+        // Out of rects: the last one grows to cover everything, which is always correct
+        fprintf(stderr, "[xvg] more than %d forced-dirty rects, repainting every tile\n", XVG_PAINT_DIRTY_RECTS_CAPACITY);
+        int32_t* r = xcl->frame.dirty_rects[XVG_PAINT_DIRTY_RECTS_CAPACITY - 1];
+        r[0]       = INT32_MIN;
+        r[1]       = INT32_MIN;
+        r[2]       = INT32_MAX;
+        r[3]       = INT32_MAX;
+    }
+}
+
+void xvg_command_list_gate_open(XVGCommandList* xcl) { xcl->frame.gate_open = true; }
+
+void xvg_command_list_gate_force_dirty(XVGCommandList* xcl, const int32_t rect[4])
+{
+    const unsigned n = xcl->frame.num_gate_rects;
+    XVG_ASSERT(n < XVG_GATE_RECTS_CAPACITY);
+    if (n < XVG_GATE_RECTS_CAPACITY)
+    {
+        memcpy(xcl->frame.gate_rects[n], rect, sizeof(xcl->frame.gate_rects[n]));
+        xcl->frame.num_gate_rects = n + 1;
+    }
+    else
+    {
+        // Out of rects: the last one grows to cover everything, which is always correct
+        fprintf(stderr, "[xvg] more than %d gate rects, repainting every tile while open\n", XVG_GATE_RECTS_CAPACITY);
+        int32_t* r = xcl->frame.gate_rects[XVG_GATE_RECTS_CAPACITY - 1];
+        r[0]       = INT32_MIN;
+        r[1]       = INT32_MIN;
+        r[2]       = INT32_MAX;
+        r[3]       = INT32_MAX;
+    }
+}
+
+int xvg_command_list_gate_args(XVGCommandList* xcl, int x, int y, int z)
+{
+    const unsigned n = xcl->frame.num_gate_args;
+    XVG_ASSERT(n < XVG_GATE_ARGS_CAPACITY);
+    if (n >= XVG_GATE_ARGS_CAPACITY)
+    {
+        fprintf(stderr, "[xvg] more than %d gated args\n", XVG_GATE_ARGS_CAPACITY);
+        return -1;
+    }
+    xcl->frame.gate_args[n][0] = x;
+    xcl->frame.gate_args[n][1] = y;
+    xcl->frame.gate_args[n][2] = z;
+    xcl->frame.gate_args[n][3] = 0;
+    xcl->frame.num_gate_args   = n + 1;
+    return (int)(sizeof(uint32_t) * (4 + 3 * n));
+}
+
 void xvg_command_list_begin_frame(XVGCommandList* xcl)
 {
     memset(&xcl->frame, 0, sizeof(xcl->frame));
+    // Until xvg_command_list_build_paint() says otherwise
+    xcl->paint.raster_only = true;
+}
+
+// Replays one batch of shapes and text on the raster pipelines, in a pass whose logical size is pass_width x pass_height
+static void _xvg_replay_draw(XVGCommandList* xcl, XVGCommandDraw* draw, float pass_width, float pass_height)
+{
+    XVG* xvg = xcl->xvg;
+    draw->shape_buffer_start = xm_mini(draw->shape_buffer_start, XVG_ARRLEN(xcl->shapes));
+    draw->shape_buffer_end   = xm_mini(draw->shape_buffer_end, XVG_ARRLEN(xcl->shapes));
+
+    const int num_shapes = draw->shape_buffer_end - draw->shape_buffer_start;
+    XVG_ASSERT(num_shapes >= 0);
+    if (num_shapes)
+    {
+        sg_apply_pipeline(xvg->pip_shapes);
+
+        for (int i = 0; i < XVG_ARRLEN(draw->shape_texture); i++)
+        {
+            if (draw->shape_texture[i].id == 0)
+                draw->shape_texture[i] = xvg->fallback_img_view;
+        }
+
+        sg_sampler smp = draw->shape_sampler;
+        if (smp.id == 0)
+            smp = xvg->smp_linear;
+
+        sg_apply_bindings(&(sg_bindings){
+            .views[VIEW_vs_xvg_shapes_buffer]      = xcl->shapes_sbv,
+            .views[VIEW_fs_xvg_shapes_line_buffer] = xcl->lines_sbv,
+            .views[VIEW_fs_xvg_shapes_tex1]        = draw->shape_texture[0],
+            .views[VIEW_fs_xvg_shapes_tex2]        = draw->shape_texture[1],
+            .views[VIEW_fs_xvg_shapes_tex3]        = draw->shape_texture[2],
+            .views[VIEW_fs_xvg_shapes_tex4]        = draw->shape_texture[3],
+            .samplers[SMP_fs_xvg_shapes_smp]       = smp,
+        });
+
+        vs_xvg_shapes_uniforms_t uniforms = {
+            .u_size                  = {pass_width, pass_height},
+            .u_storage_buffer_offset = draw->shape_buffer_start,
+        };
+
+        sg_image      img            = sg_query_view_desc(draw->shape_texture[0]).texture.image;
+        sg_image_desc img_desc       = sg_query_image_desc(img);
+        uniforms.u_texture_size_1[0] = img_desc.width;
+        uniforms.u_texture_size_1[1] = img_desc.height;
+
+        img                          = sg_query_view_desc(draw->shape_texture[1]).texture.image;
+        img_desc                     = sg_query_image_desc(img);
+        uniforms.u_texture_size_2[0] = img_desc.width;
+        uniforms.u_texture_size_2[1] = img_desc.height;
+
+        img                          = sg_query_view_desc(draw->shape_texture[2]).texture.image;
+        img_desc                     = sg_query_image_desc(img);
+        uniforms.u_texture_size_3[0] = img_desc.width;
+        uniforms.u_texture_size_3[1] = img_desc.height;
+
+        img                          = sg_query_view_desc(draw->shape_texture[3]).texture.image;
+        img_desc                     = sg_query_image_desc(img);
+        uniforms.u_texture_size_4[0] = img_desc.width;
+        uniforms.u_texture_size_4[1] = img_desc.height;
+
+        sg_apply_uniforms(UB_vs_xvg_shapes_uniforms, &SG_RANGE(uniforms));
+        sg_draw(0, 4, num_shapes);
+    }
+
+    draw->text_buffer_start = xm_mini(draw->text_buffer_start, XVG_ARRLEN(xcl->text));
+    draw->text_buffer_end   = xm_mini(draw->text_buffer_end, XVG_ARRLEN(xcl->text));
+
+    const int num_text = draw->text_buffer_end - draw->text_buffer_start;
+    XVG_ASSERT(num_text >= 0);
+    if (num_text)
+    {
+        sg_apply_pipeline(xvg_is_text_lcd(xvg) ? xvg->pip_text_lcd : xvg->pip_text_grey);
+        // clang-format off
+        sg_apply_bindings(&(sg_bindings){
+            .views[VIEW_vs_xvg_text_buffer] = xcl->text_sbv,
+            .views[VIEW_fs_xvg_text_atlas1] = xvg->atlases[0].img_view.id ? xvg->atlases[0].img_view : xvg->fallback_img_view,
+            .views[VIEW_fs_xvg_text_atlas2] = xvg->atlases[1].img_view.id ? xvg->atlases[1].img_view : xvg->fallback_img_view,
+            .views[VIEW_fs_xvg_text_atlas3] = xvg->atlases[2].img_view.id ? xvg->atlases[2].img_view : xvg->fallback_img_view,
+            .views[VIEW_fs_xvg_text_atlas4] = xvg->atlases[3].img_view.id ? xvg->atlases[3].img_view : xvg->fallback_img_view,
+            .views[VIEW_fs_xvg_text_atlas5] = xvg->atlases[4].img_view.id ? xvg->atlases[4].img_view : xvg->fallback_img_view,
+            .views[VIEW_fs_xvg_text_atlas6] = xvg->atlases[5].img_view.id ? xvg->atlases[5].img_view : xvg->fallback_img_view,
+            .views[VIEW_fs_xvg_text_atlas7] = xvg->atlases[6].img_view.id ? xvg->atlases[6].img_view : xvg->fallback_img_view,
+            .views[VIEW_fs_xvg_text_atlas8] = xvg->atlases[7].img_view.id ? xvg->atlases[7].img_view : xvg->fallback_img_view,
+            .samplers[SMP_fs_xvg_text_smp] = xvg->smp_nearest_neighbour,
+        });
+        // clang-format on
+
+        // Glyph positions are in xvg_text_scale() pixels: a smaller view size draws each texel text_zoom times
+        const float            text_scale = (float)xvg_text_scale(xvg);
+        vs_xvg_text_uniforms_t uniforms   = {
+              .u_view_size  = {pass_width * text_scale, pass_height * text_scale},
+              .u_sbo_offset = draw->text_buffer_start,
+              .u_text_gamma = {xvg->text_gamma_light, xvg->text_gamma_dark},
+        };
+        sg_apply_uniforms(UB_vs_xvg_text_uniforms, &SG_RANGE(uniforms));
+
+        sg_draw(0, 4, num_text);
+    }
+}
+
+// One compute pass painting the dirty tiles of the scene from the items before cutoff. Dispatched indirectly with the
+// args binning wrote, so the dirty list never comes back to the CPU: byte 4 of tile_counts, or when gated, byte 4 of
+// the gate buffer (the same args, or 0 while the gate is closed)
+static void _xvg_paint_tiles(XVGCommandList* xcl, uint32_t cutoff, bool gated)
+{
+    XVG*      xvg     = xcl->xvg;
+    const int tiles_x = (xcl->paint.target_size[0] + 15) / 16;
+
+    sg_bindings b                                  = xcl->paint.bindings;
+    b.views[VIEW_cs_xvg_paint_shapes_buffer]      = xcl->shapes_sbv;
+    b.views[VIEW_cs_xvg_paint_line_buffer]        = xcl->lines_sbv;
+    b.views[VIEW_cs_xvg_paint_text_buffer]        = xcl->text_sbv;
+    b.views[VIEW_cs_xvg_paint_draws_buffer]       = xcl->paint.draws_sbv;
+    b.views[VIEW_cs_xvg_paint_items_buffer]       = xcl->paint.items_sbv;
+    b.views[VIEW_cs_xvg_paint_textures_buffer]    = xcl->paint.textures_sbv;
+    b.views[VIEW_cs_xvg_paint_tile_items_buffer]  = xcl->paint.tile_items_sbv;
+    b.views[VIEW_cs_xvg_paint_tile_counts_buffer] = xcl->paint.tile_counts_sbv;
+
+    const cs_xvg_paint_uniforms_t uniforms = {
+        .u_target_size = {xcl->paint.target_size[0], xcl->paint.target_size[1]},
+        .u_tiles_x     = tiles_x,
+        .u_item_cutoff = (int)cutoff,
+        .u_text_gamma  = {xvg->text_gamma_light, xvg->text_gamma_dark},
+        .u_text_raster = (int)xvg->_text_raster_type,
+        .u_num_draws   = (int)xcl->paint.num_draws,
+    };
+
+    sg_begin_pass(&(sg_pass){.compute = true, .label = XVG_LABEL("xvg paint")});
+    sg_apply_pipeline(xvg->pip_paint);
+    sg_apply_bindings(&b);
+    sg_apply_uniforms(UB_cs_xvg_paint_uniforms, &SG_RANGE(uniforms));
+    sg_dispatch_indirect(gated ? xcl->paint.gate_sbo : xcl->paint.tile_counts_sbo, (int)sizeof(uint32_t));
+    sg_end_pass();
 }
 
 void xvg_command_list_end_frame(XVGCommandList* xcl)
@@ -3131,6 +4419,89 @@ void xvg_command_list_end_frame(XVGCommandList* xcl)
         sg_write_buffer_transient(&(sg_write_buffer_desc){.src.data = range, .dst.buffer = xcl->text_sbo});
     }
 
+    // Compute painter (plan §7 order): binning first, then the commands in order. Scene segments draw nothing; each
+    // one's end paints the scene from the items before it, so the passes after it (blur captures, the composite) see
+    // the scene as raster replay would have left it. Offscreen passes replay raster where they were recorded
+    const bool paint     = !xcl->paint.raster_only;
+    sg_image   scene_img = {0};
+
+    // The CPU's half of the gate (plan §7): open if a gated pass's inputs_hash, or their count, differs from last
+    // frame's. Then this frame's become last frame's
+    {
+        const unsigned n          = xcl->frame.num_gated;
+        const bool     same_n     = n == xcl->paint.num_gated_prev;
+        const int      cmp        = memcmp(xcl->frame.gated_hashes, xcl->paint.gated_hashes_prev, sizeof(uint32_t) * n);
+        xcl->frame.gate_open      = xcl->frame.gate_open || !same_n || cmp != 0;
+        xcl->paint.num_gated_prev = n;
+        memcpy(xcl->paint.gated_hashes_prev, xcl->frame.gated_hashes, sizeof(xcl->frame.gated_hashes));
+    }
+    // A raster frame draws the whole scene, so the gate is open: write the gate word and gated args on their own
+    const bool any_gated = xcl->frame.num_gated > 0 || xcl->frame.num_gate_args > 0;
+    if (!paint && any_gated && xcl->paint.gate_sbv.id)
+    {
+        cs_xvg_bin_uniforms_t uniforms = {.u_gate_open = 1, .u_gate_all = 1};
+        uniforms.u_num_gate_args       = (int)xcl->frame.num_gate_args;
+        memcpy(uniforms.u_gate_args, xcl->frame.gate_args, sizeof(xcl->frame.gate_args));
+
+        sg_begin_pass(&(sg_pass){.compute = true, .label = XVG_LABEL("xvg gate")});
+        sg_apply_pipeline(xvg->pip_gate_args);
+        sg_bindings b                              = {0};
+        b.views[VIEW_cs_xvg_gate_args_gate_buffer] = xcl->paint.gate_sbv;
+        sg_apply_bindings(&b);
+        sg_apply_uniforms(UB_cs_xvg_bin_uniforms, &SG_RANGE(uniforms));
+        sg_dispatch(1, 1, 1);
+        sg_end_pass();
+    }
+    if (!paint)
+    {
+        // The scene is drawn raster, so the tile hashes no longer describe it: the next painted frame paints every tile
+        xcl->paint.hashed_size[0] = 0;
+        xcl->paint.hashed_size[1] = 0;
+    }
+    if (paint)
+    {
+        // Effects (plan §6), before anything samples them. Each changed one is cleared to transparent in its region,
+        // then drawn with the viewport placing its device rect on that region. The scissor keeps it there
+        bool any_render = false;
+        for (unsigned i = 0; i < xcl->paint.num_effects; i++)
+            any_render = any_render || xcl->paint.effects[i].render;
+        if (any_render)
+        {
+            sg_begin_pass(&(sg_pass){
+                .action.colors[0]     = {.load_action = SG_LOADACTION_LOAD, .store_action = SG_STOREACTION_STORE},
+                .attachments.colors[0] = xcl->paint.effects_att,
+                .label                 = XVG_LABEL("xvg effects"),
+            });
+            for (unsigned i = 0; i < xcl->paint.num_effects; i++)
+            {
+                const XVGPaintEffect* fx = &xcl->paint.effects[i];
+                if (!fx->render)
+                    continue;
+                const int w = fx->dst[2] - fx->dst[0];
+                const int h = fx->dst[3] - fx->dst[1];
+                sg_apply_viewport(fx->src[0], fx->src[1], w, h, true);
+                sg_apply_scissor_rect(fx->src[0], fx->src[1], w, h, true);
+                sg_apply_pipeline(xvg->pip_effect_clear);
+                sg_draw(0, 3, 1);
+
+                sg_apply_viewport(
+                    fx->src[0] - fx->dst[0],
+                    fx->src[1] - fx->dst[1],
+                    xcl->paint.target_size[0],
+                    xcl->paint.target_size[1],
+                    true);
+                const XVGCommandCustom* custom = &xcl->commands[fx->cmd_idx].custom;
+                custom->func(custom->uptr);
+            }
+            sg_end_pass();
+        }
+
+        xvg_command_list_bin_paint(xcl);
+
+        scene_img = sg_query_view_desc(xcl->paint.bindings.views[VIEW_cs_xvg_paint_scene]).storage_image.image;
+    }
+    bool in_scene = false; // In a scene segment while painting: its draws aren't replayed
+
     // Process commands
     // Logical size of the current pass's render target. Set by each pass, in the order they're replayed
     float pass_width       = 0;
@@ -3151,14 +4522,41 @@ void xvg_command_list_end_frame(XVGCommandList* xcl)
         {
             XVGCommandBeginPass* p = &cmd->beginPass;
             XVG_ASSERT(p->pass_idx > 0 && p->pass_idx < XVG_ARRLEN(xcl->passes));
-            sg_begin_pass(&xcl->passes[p->pass_idx]);
+            if (p->skip)
+            {
+                // Unchanged offscreen pass (xvg_command_end_pass()): jump to its end pass, which then moves on past it.
+                // Only custom draws and scissors lie between, none of which run outside a pass
+                int next = cmd->next_idx;
+                while (next > 0 && next < XVG_ARRLEN(xcl->commands) && xcl->commands[next].type != XVG_CMD_END_PASS)
+                    next = xcl->commands[next].next_idx;
+                XVG_ASSERT(next > 0 && next < XVG_ARRLEN(xcl->commands));
+                cmd_idx = next > 0 && next < XVG_ARRLEN(xcl->commands) ? xcl->commands[next].next_idx : 0;
+                ncommands++;
+                continue;
+            }
             pass_width  = p->width;
             pass_height = p->height;
+            if (paint)
+            {
+                sg_view col = xcl->passes[p->pass_idx].attachments.colors[0];
+                in_scene    = col.id && sg_query_view_desc(col).color_attachment.image.id == scene_img.id;
+            }
+            sg_begin_pass(&xcl->passes[p->pass_idx]);
             break;
         }
         case XVG_CMD_END_PASS:
+        {
             sg_end_pass();
+            // A scene segment ending just before a gated pass is that pass's capture paint: it dispatches from the
+            // gated args, so a closed gate paints nothing there
+            const int  next  = cmd->next_idx;
+            const bool gated = next > 0 && next < XVG_ARRLEN(xcl->commands) &&
+                               xcl->commands[next].type == XVG_CMD_CUSTOM_PASS && xcl->commands[next].custom_pass.gated;
+            if (in_scene)
+                _xvg_paint_tiles(xcl, cmd->endPass.paint_cutoff, gated);
+            in_scene = false;
             break;
+        }
         case XVG_CMD_SET_SCISSOR:
         {
             XVGCommandSetScissor* s = &cmd->scissor;
@@ -3168,6 +4566,11 @@ void xvg_command_list_end_frame(XVGCommandList* xcl)
         case XVG_CMD_CUSTOM:
         {
             XVGCommandCustom* custom = &cmd->custom;
+            // Tracked ones are effects, drawn before the painter. xvg_command_list_build_paint() marks frames with
+            // untracked ones raster_only
+            XVG_ASSERT(!in_scene || custom->tracked);
+            if (in_scene)
+                break;
             custom->func(custom->uptr);
             break;
         }
@@ -3178,105 +4581,11 @@ void xvg_command_list_end_frame(XVGCommandList* xcl)
             break;
         }
         case XVG_CMD_DRAW:
-        {
+            if (in_scene)
+                break;
             num_batch_groups++;
-
-            XVGCommandDraw* draw = &cmd->draw;
-
-            draw->shape_buffer_start = xm_mini(draw->shape_buffer_start, XVG_ARRLEN(xcl->shapes));
-            draw->shape_buffer_end   = xm_mini(draw->shape_buffer_end, XVG_ARRLEN(xcl->shapes));
-
-            const int num_shapes = draw->shape_buffer_end - draw->shape_buffer_start;
-            XVG_ASSERT(num_shapes >= 0);
-            if (num_shapes)
-            {
-                sg_apply_pipeline(xvg->pip_shapes);
-
-                for (int i = 0; i < XVG_ARRLEN(draw->shape_texture); i++)
-                {
-                    if (draw->shape_texture[i].id == 0)
-                        draw->shape_texture[i] = xvg->fallback_img_view;
-                }
-
-                sg_sampler smp = draw->shape_sampler;
-                if (smp.id == 0)
-                    smp = xvg->smp_linear;
-
-                sg_apply_bindings(&(sg_bindings){
-                    .views[VIEW_vs_xvg_shapes_buffer]      = xcl->shapes_sbv,
-                    .views[VIEW_fs_xvg_shapes_line_buffer] = xcl->lines_sbv,
-                    .views[VIEW_fs_xvg_shapes_tex1]        = draw->shape_texture[0],
-                    .views[VIEW_fs_xvg_shapes_tex2]        = draw->shape_texture[1],
-                    .views[VIEW_fs_xvg_shapes_tex3]        = draw->shape_texture[2],
-                    .views[VIEW_fs_xvg_shapes_tex4]        = draw->shape_texture[3],
-                    .samplers[SMP_fs_xvg_shapes_smp]       = smp,
-                });
-
-                vs_xvg_shapes_uniforms_t uniforms = {
-                    .u_size                  = {pass_width, pass_height},
-                    .u_storage_buffer_offset = draw->shape_buffer_start,
-                };
-
-                sg_image      img            = sg_query_view_desc(draw->shape_texture[0]).texture.image;
-                sg_image_desc img_desc       = sg_query_image_desc(img);
-                uniforms.u_texture_size_1[0] = img_desc.width;
-                uniforms.u_texture_size_1[1] = img_desc.height;
-
-                img                          = sg_query_view_desc(draw->shape_texture[1]).texture.image;
-                img_desc                     = sg_query_image_desc(img);
-                uniforms.u_texture_size_2[0] = img_desc.width;
-                uniforms.u_texture_size_2[1] = img_desc.height;
-
-                img                          = sg_query_view_desc(draw->shape_texture[2]).texture.image;
-                img_desc                     = sg_query_image_desc(img);
-                uniforms.u_texture_size_3[0] = img_desc.width;
-                uniforms.u_texture_size_3[1] = img_desc.height;
-
-                img                          = sg_query_view_desc(draw->shape_texture[3]).texture.image;
-                img_desc                     = sg_query_image_desc(img);
-                uniforms.u_texture_size_4[0] = img_desc.width;
-                uniforms.u_texture_size_4[1] = img_desc.height;
-
-                sg_apply_uniforms(UB_vs_xvg_shapes_uniforms, &SG_RANGE(uniforms));
-                sg_draw(0, 4, num_shapes);
-            }
-
-            draw->text_buffer_start = xm_mini(draw->text_buffer_start, XVG_ARRLEN(xcl->text));
-            draw->text_buffer_end   = xm_mini(draw->text_buffer_end, XVG_ARRLEN(xcl->text));
-
-            const int num_text = draw->text_buffer_end - draw->text_buffer_start;
-            XVG_ASSERT(num_text >= 0);
-            if (num_text)
-            {
-                sg_apply_pipeline(xvg_is_text_lcd(xvg) ? xvg->pip_text_lcd : xvg->pip_text_grey);
-                // clang-format off
-                sg_apply_bindings(&(sg_bindings){
-                    .views[VIEW_vs_xvg_text_buffer] = xcl->text_sbv,
-                    .views[VIEW_fs_xvg_text_atlas1] = xvg->atlases[0].img_view.id ? xvg->atlases[0].img_view : xvg->fallback_img_view,
-                    .views[VIEW_fs_xvg_text_atlas2] = xvg->atlases[1].img_view.id ? xvg->atlases[1].img_view : xvg->fallback_img_view,
-                    .views[VIEW_fs_xvg_text_atlas3] = xvg->atlases[2].img_view.id ? xvg->atlases[2].img_view : xvg->fallback_img_view,
-                    .views[VIEW_fs_xvg_text_atlas4] = xvg->atlases[3].img_view.id ? xvg->atlases[3].img_view : xvg->fallback_img_view,
-                    .views[VIEW_fs_xvg_text_atlas5] = xvg->atlases[4].img_view.id ? xvg->atlases[4].img_view : xvg->fallback_img_view,
-                    .views[VIEW_fs_xvg_text_atlas6] = xvg->atlases[5].img_view.id ? xvg->atlases[5].img_view : xvg->fallback_img_view,
-                    .views[VIEW_fs_xvg_text_atlas7] = xvg->atlases[6].img_view.id ? xvg->atlases[6].img_view : xvg->fallback_img_view,
-                    .views[VIEW_fs_xvg_text_atlas8] = xvg->atlases[7].img_view.id ? xvg->atlases[7].img_view : xvg->fallback_img_view,
-                    .samplers[SMP_fs_xvg_text_smp] = xvg->smp_nearest_neighbour,
-                });
-                // clang-format on
-
-                // Glyph positions are in xvg_text_scale() pixels: a smaller view size draws each texel text_zoom times
-                const float            text_scale = (float)xvg_text_scale(xvg);
-                vs_xvg_text_uniforms_t uniforms   = {
-                      .u_view_size  = {pass_width * text_scale, pass_height * text_scale},
-                      .u_sbo_offset = draw->text_buffer_start,
-                      .u_text_gamma = {xvg->text_gamma_light, xvg->text_gamma_dark},
-                };
-                sg_apply_uniforms(UB_vs_xvg_text_uniforms, &SG_RANGE(uniforms));
-
-                sg_draw(0, 4, num_text);
-            }
+            _xvg_replay_draw(xcl, &cmd->draw, pass_width, pass_height);
             break;
-        }
         }
 
         XVG_ASSERT(cmd->next_idx >= 0 && cmd->next_idx < XVG_ARRLEN(xcl->commands));
