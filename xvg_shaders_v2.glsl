@@ -1,16 +1,14 @@
 // xvg_shaders_v2.glsl: tile-binned compute renderer. Layout of every buffer and binding is in the design doc, §12.
 //
 // Blocks shared by the programs:
-//   xvg2_common  item struct, defines and unpacking helpers. Every program
-//   xvg2_fnv     the FNV-1a fold for item and tile hashes
-//   xvg2_frame   uniform block 0. Every program
-//   xvg2_segments the line segment buffer, view slot 1
-//   xvg2_sdf     xvg_eval_item and the textures and samplers it reads. Paint only.
-//                Include it after xvg2_common, xvg2_frame and xvg2_segments
+//   xvg_common  item struct, defines and unpacking helpers. Every program
+//   xvg_fnv     the FNV-1a fold for item and tile hashes
+//   xvg_frame   uniform block 0. Every program
+//   xvg_segments the line segment buffer, view slot 1
+//   xvg_sdf     xvg_eval_item and the textures and samplers it reads. Paint only.
+//                Include it after xvg_common, xvg_frame and xvg_segments
 
-@module xvg2
-
-@block xvg2_common
+@block xvg_common
 #define XVG_TILE_SIZE          16
 #define XVG_REGION_TILES       8                                // coarse region edge, tiles
 #define XVG_ITEMS_CAPACITY     8192
@@ -26,7 +24,7 @@
 #define XVG_BIN_THREADS        64
 #define XVG_COMPARE_THREADS    (XVG_REGION_TILES * XVG_REGION_TILES) // one per tile of a coarse region
 
-// 80 bytes, device pixels. Must match XVG2Item in xvg_v2.h
+// 80 bytes, device pixels. Must match XVGItem in xvg_v2.h
 struct xvg_item
 {
     vec2 topleft;
@@ -110,7 +108,7 @@ ivec4 xvg_item_clip(xvg_item it)
 uvec2 xvg_item_segments(xvg_item it) { return uvec2(it.aux & 0xffffu, it.aux >> 16); }
 @end
 
-@block xvg2_fnv
+@block xvg_fnv
 #define XVG_FNV_SEED 2166136261u
 
 uint xvg_fnv(uint h, uint word)
@@ -119,7 +117,7 @@ uint xvg_fnv(uint h, uint word)
 }
 @end
 
-@block xvg2_frame
+@block xvg_frame
 // Uniform slot 0, every program (§12.4). Tables are packed four to a vector: entry i is a[i >> 2][i & 3]
 layout(binding=0) uniform xvg_frame {
     ivec4 u_target;          // width px, height px, tiles_x, tiles_y
@@ -138,7 +136,7 @@ layout(binding=0) uniform xvg_frame {
 float xvg_layer_opacity(uint layer) { return u_layer_opacity[layer >> 2][layer & 3u]; }
 @end
 
-@block xvg2_segments
+@block xvg_segments
 // View slot 1 (§12.5). Line plots read [first, first + count) of it
 struct xvg_line_segment {
     float y;
@@ -149,7 +147,7 @@ layout(binding=1) readonly buffer xvg_line_segments_sb {
 };
 @end
 
-@block xvg2_sdf
+@block xvg_sdf
 // View slots 12-27, sampler slots 0-1 (§12.5)
 layout(binding=12) uniform texture2D xvg_tex0;
 layout(binding=13) uniform texture2D xvg_tex1;
@@ -789,15 +787,15 @@ vec4 xvg_eval_item(xvg_item vert, vec2 px, out vec3 coverage)
 
 // Dispatch A, item prep (§3). One thread per item: its draw position, tile range, hash and coarse region bits.
 // Everything written is indexed by 'sorted', so later dispatches see items in draw order
-@cs cs_xvg2_prep
-@include_block xvg2_common
-@include_block xvg2_fnv
-@include_block xvg2_frame
-@include_block xvg2_segments
+@cs cs_xvg_prep
+@include_block xvg_common
+@include_block xvg_fnv
+@include_block xvg_frame
+@include_block xvg_segments
 
 layout(local_size_x = XVG_PREP_THREADS) in;
 
-// View slots 0-4 (§12.5). Slot 1 comes with xvg2_segments
+// View slots 0-4 (§12.5). Slot 1 comes with xvg_segments
 layout(binding=0) readonly buffer xvg_items_sb {
     xvg_item items[];
 };
@@ -929,10 +927,10 @@ void main()
 // Dispatch B, tile binning and tile hash (§3). One workgroup per tile. The coarse region's bitset is walked in
 // rounds of one word per thread, so each round covers XVG_BIN_THREADS * 32 consecutive 'sorted' positions and a
 // prefix sum over the threads' survivor counts keeps the list in draw order
-@cs cs_xvg2_bin
-@include_block xvg2_common
-@include_block xvg2_fnv
-@include_block xvg2_frame
+@cs cs_xvg_bin
+@include_block xvg_common
+@include_block xvg_fnv
+@include_block xvg_frame
 
 layout(local_size_x = XVG_BIN_THREADS) in;
 
@@ -1106,10 +1104,10 @@ void main()
 // A capture beneath it on a lower layer may be drawn inside the source rect. Its output is drawn with a fill whose
 // hash doesn't change when the output does, and is rewritten after this frame's capture paints. So a capture also
 // changes the frame after a lower layer capture whose scene rect overlaps its source rect changed
-@cs cs_xvg2_capture_compare
-@include_block xvg2_common
-@include_block xvg2_fnv
-@include_block xvg2_frame
+@cs cs_xvg_capture_compare
+@include_block xvg_common
+@include_block xvg_fnv
+@include_block xvg_frame
 
 layout(local_size_x = XVG_COMPARE_THREADS) in;
 
@@ -1231,9 +1229,9 @@ void main()
 // Dispatch B3, tile compare (§3). One workgroup per coarse region, one thread per tile of it. A tile whose hash
 // changed, or every tile when forced, is appended to the dirty list; the count is the paint's indirect
 // num_groups_x. The region padding past the target only clears the bitset
-@cs cs_xvg2_tile_compare
-@include_block xvg2_common
-@include_block xvg2_frame
+@cs cs_xvg_tile_compare
+@include_block xvg_common
+@include_block xvg_frame
 
 layout(local_size_x = XVG_COMPARE_THREADS) in;
 
@@ -1313,9 +1311,9 @@ void main()
 
 // Tile painting shared by the scene paint and the capture paint (§4, §7). Items are composited front to back
 // with the under operator into premultiplied colour and per-channel transmittance, so LCD glyphs need no
-// dual-source blending. Include it after xvg2_common, xvg2_frame, xvg2_segments and xvg2_sdf
-@block xvg2_paint_tile
-// View slots 0 and 5 (§12.5). Slot 1, the textures and the samplers come with xvg2_sdf
+// dual-source blending. Include it after xvg_common, xvg_frame, xvg_segments and xvg_sdf
+@block xvg_paint_tile
+// View slots 0 and 5 (§12.5). Slot 1, the textures and the samplers come with xvg_sdf
 layout(binding=0) readonly buffer xvg_items_sb {
     xvg_item items[];
 };
@@ -1397,12 +1395,12 @@ vec4 xvg_composite(int count, vec2 px)
 @end
 
 // One workgroup per dirty tile, one thread per pixel (§4). The whole tile is written; the target is never read
-@cs cs_xvg2_paint
-@include_block xvg2_common
-@include_block xvg2_frame
-@include_block xvg2_segments
-@include_block xvg2_sdf
-@include_block xvg2_paint_tile
+@cs cs_xvg_paint
+@include_block xvg_common
+@include_block xvg_frame
+@include_block xvg_segments
+@include_block xvg_sdf
+@include_block xvg_paint_tile
 
 layout(local_size_x = XVG_TILE_SIZE, local_size_y = XVG_TILE_SIZE) in;
 
@@ -1446,12 +1444,12 @@ void main()
 // source rect, unclamped, one thread per pixel. Items at or past the cutoff, layer_base[capture layer] in sorted
 // space, are skipped. Pixel p inside the source rect goes to p - src.xy + dst_xy of the output image; where p is
 // outside the target it gets the clear colour, opaque black, so the blur never reads stale pixels
-@cs cs_xvg2_capture
-@include_block xvg2_common
-@include_block xvg2_frame
-@include_block xvg2_segments
-@include_block xvg2_sdf
-@include_block xvg2_paint_tile
+@cs cs_xvg_capture
+@include_block xvg_common
+@include_block xvg_frame
+@include_block xvg_segments
+@include_block xvg_sdf
+@include_block xvg_paint_tile
 
 layout(local_size_x = XVG_TILE_SIZE, local_size_y = XVG_TILE_SIZE) in;
 
@@ -1491,9 +1489,9 @@ void main()
 }
 @end
 
-@program prep cs_xvg2_prep
-@program bin cs_xvg2_bin
-@program capture_compare cs_xvg2_capture_compare
-@program tile_compare cs_xvg2_tile_compare
-@program paint cs_xvg2_paint
-@program capture cs_xvg2_capture
+@program xvg_prep cs_xvg_prep
+@program xvg_bin cs_xvg_bin
+@program xvg_capture_compare cs_xvg_capture_compare
+@program xvg_tile_compare cs_xvg_tile_compare
+@program xvg_paint cs_xvg_paint
+@program xvg_capture cs_xvg_capture
